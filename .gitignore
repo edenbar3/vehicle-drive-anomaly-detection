@@ -1,0 +1,15 @@
+# macOS
+.DS_Store
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Raw videos & large outputs (keep only data/sample/)
+*.mp4
+*.zip
+*.pt
+data/chunks/
+data/videos_metadata.parquet
+data/detections.parquet
