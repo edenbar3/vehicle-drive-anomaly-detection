@@ -13,3 +13,15 @@ __pycache__/
 data/chunks/
 data/videos_metadata.parquet
 data/detections.parquet
+
+# Local data (download from Drive or generate with scripts/make_fake_data.py)
+data/*
+!data/sample/
+
+# Outputs of anomaly/ and demo/
+results/
+
+# Personal notes for Claude Code
+Claude.md
+CLAUDE.md
+.pytest_cache/
