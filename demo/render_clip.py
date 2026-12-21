@@ -255,7 +255,7 @@ def draw_graph(fr: pd.DataFrame, f: int, row, first_alarm: int, k: int, scorer: 
     Y = lambda v: int(B - (B - T) * min(max(v, 0.0), 1.0))            # noqa: E731
 
     cv2.putText(g, "Scene risk (live)", (L, 22), FONT, 0.6, INK, 1, AA)
-    cv2.putText(g, f"scorer: {scorer}   |   alarm = risk above 0.5 for {k} frames in a row",
+    cv2.putText(g, f"model: {scorer}   |   alarm = risk above 0.5 for {k} frames in a row",
                 (L + 200, 22), FONT, 0.45, INK2, 1, AA)
     for v in (0.0, 0.25, 0.5, 0.75, 1.0):
         cv2.line(g, (L, Y(v)), (R, Y(v)), GRIDC, 1)
@@ -378,7 +378,7 @@ def render(clip_id: str, paths: DataPaths | None = None, force_synthetic: bool =
     poster_frame = first_alarm if first_alarm >= 0 else min(len(fr) - 1, int(row["crash_start_frame"])
                                                             if row["crash_start_frame"] >= 0
                                                             else len(fr) // 2)
-    scorer_name = {"kalman": "Kalman baseline", "features": "feature baseline",
+    scorer_name = {"kalman": "motion-prediction baseline", "features": "motion-features baseline",
                    "nn": "neural network"}.get(params.source, params.source)
     f = 0
     while True:

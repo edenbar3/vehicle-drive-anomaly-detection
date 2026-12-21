@@ -106,7 +106,7 @@ python -m anomaly.evaluate --split test     # both baselines (+NN), comparison, 
 python -m demo.render_clip --pick           # choose the 5 typical demo clips (test split)
 python scripts/download_data.py             # fetch the videos of the picked clips
 python -m demo.render_clip --pick           # render them on the real video
-streamlit run demo/app.py                   # dashboard: Live demo / Results / Pipeline
+streamlit run demo/app.py                   # dashboard: Live demo / Results / How it works
 python -m pytest                            # 30 tests
 ```
 
@@ -139,7 +139,7 @@ Outputs (in `results/`, git-ignored):
 | `plots.py` | report figures |
 | `evaluate.py` | runs all scorers, picks the default on val, writes everything |
 | `../demo/render_clip.py` | Kalman boxes coloured by risk + live risk graph + alarm banner → mp4 |
-| `../demo/app.py` | Streamlit dashboard |
+| `../demo/app.py` | Streamlit dashboard (presentation settings in `../.streamlit/config.toml`: no Deploy button or developer menu; developer options in a collapsed sidebar section) |
 | `../scripts/download_data.py`, `check_data.py`, `make_fake_data.py` | data download, checks, fake fallback |
 
 ## Decisions (and why)

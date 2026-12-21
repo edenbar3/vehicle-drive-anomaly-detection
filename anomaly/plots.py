@@ -93,69 +93,71 @@ def plot_tta_far(curve: list[dict], m: dict, path: Path):
         ax.plot(100 * c["false_alarm_rate"], c[col], color=BLUE, marker="o", ms=3)
         if val is not None and m["false_alarm_rate"] is not None:
             ax.plot(100 * m["false_alarm_rate"], val, "o", ms=9, color=CRITICAL, zorder=5)
-            ax.annotate("τ chosen on val", (100 * m["false_alarm_rate"], val),
+            ax.annotate("chosen threshold", (100 * m["false_alarm_rate"], val),
                         textcoords="offset points", xytext=(8, -14), color=INK)
         ax.set(xlabel="False alarm rate on normal clips (%)", ylabel=ylab, xlim=(0, 100))
-    fig.suptitle("Warning time vs false alarms as τ changes", color=INK)
+    fig.suptitle("Warning time vs false alarms as the alarm threshold changes", color=INK)
     return _save(fig, path)
 
 
-def plot_examples(fl: pd.DataFrame, ci: pd.DataFrame, path: Path, n_crash: int = 4,
-                  n_normal: int = 2):
-    """Risk-over-time small multiples: early / late / missed crashes + normal clips."""
-    crash = ci[(ci["label"] == 1) & (ci["crash_start_frame"] >= 0)].sort_values("warning_s")
-    picks = []
-    det = crash[crash["detected_before"]]
-    if len(det):
-        picks += [det.iloc[-1], det.iloc[len(det) // 2]]
-    missed = crash[~crash["detected_before"]].sort_values("clip_score")
-    if len(missed):
-        picks.append(missed.iloc[len(missed) // 2])
-    rest = crash[~crash["clip_id"].isin([p["clip_id"] for p in picks])]
-    while len(picks) < n_crash and len(rest):
-        picks.append(rest.iloc[len(rest) // 2])
-        rest = rest.drop(rest.index[len(rest) // 2])
-    normal = ci[ci["label"] == 0].sort_values("clip_score")
-    if len(normal):
-        picks += [normal.iloc[len(normal) // 2], normal.iloc[-1]][:n_normal]
-    if not picks:
-        return None
-    ncol = 3
-    nrow = int(np.ceil(len(picks) / ncol))
-    fig, axes = plt.subplots(nrow, ncol, figsize=(4 * ncol, 2.8 * nrow), sharey=True,
-                             squeeze=False)
+def plot_examples(fl: pd.DataFrame, ci: pd.DataFrame, path: Path):
+    """Risk over time for 4 TYPICAL clips (median of each group), 2 per row.
+
+    Crash warned early | crash missed
+    normal, no alarm   | normal, false alarm
+    """
     col = "risk" if "risk" in fl else "frame_score"
-    thr = 0.5 if col == "risk" else None
-    for ax, p in zip(axes.flat, picks):
+    crash = ci[(ci["label"] == 1) & (ci["crash_start_frame"] >= 0)]
+    normal = ci[ci["label"] == 0]
+
+    def median_of(df, by):
+        df = df.sort_values([by, "clip_id"])
+        return None if df.empty else df.iloc[len(df) // 2]
+
+    panels = [
+        (median_of(crash[crash["detected_before"]], "warning_s"), "Crash, warned early"),
+        (median_of(crash[~crash["detected_before"]], "clip_risk" if "clip_risk" in ci else "clip_score"),
+         "Crash, missed"),
+        (median_of(normal[normal["first_alarm_frame"] < 0], "clip_score"), "Normal driving, no alarm"),
+        (median_of(normal[normal["first_alarm_frame"] >= 0], "clip_score"), "Normal driving, false alarm"),
+    ]
+    panels = [(r, t) for r, t in panels if r is not None]
+    if not panels:
+        return None
+    nrow = int(np.ceil(len(panels) / 2))
+    fig, axes = plt.subplots(nrow, 2, figsize=(12, 4.0 * nrow), sharey=True, squeeze=False)
+    for ax, (p, title) in zip(axes.flat, panels):
         f = fl[fl["clip_id"] == p["clip_id"]]
         t = f["frame_id"] * DT
         is_crash = p["label"] == 1
-        color = ORANGE if is_crash else BLUE
-        ax.plot(t, f[col], color=color)
-        if thr is not None:
-            ax.axhline(thr, color=INK2, ls="--", lw=1)
+        ax.plot(t, f[col], color=ORANGE if is_crash else BLUE, lw=2.5, label="scene risk")
+        if col == "risk":
+            ax.axhline(0.5, color=INK2, ls="--", lw=1.2, label="alarm threshold")
         if is_crash:
             cs = p["crash_start_frame"] * DT
-            ax.axvspan(cs, t.max() + DT, color=ORANGE, alpha=0.10, lw=0)
-            ax.axvline(cs, color=ORANGE, lw=1.2)
+            ax.axvspan(cs, t.max() + DT, color=ORANGE, alpha=0.12, lw=0, label="after crash start")
         if p["first_alarm_frame"] >= 0:
-            fa = p["first_alarm_frame"] * DT
-            ax.axvline(fa, color=CRITICAL, lw=1.2, ls="-.")
+            ax.axvline(p["first_alarm_frame"] * DT, color=CRITICAL, lw=1.8, ls="-.",
+                       label="first alarm")
         if is_crash and p["detected_before"]:
-            sub = f"alarm {p['warning_s']:.1f} s before crash"
+            sub = f"alarm {p['warning_s']:.1f} s before the crash"
         elif is_crash:
-            sub = "no alarm before crash"
+            sub = "no alarm before the crash"
+        elif p["first_alarm_frame"] >= 0:
+            sub = f"alarm at {p['first_alarm_frame'] * DT:.1f} s"
         else:
-            sub = "false alarm" if p["first_alarm_frame"] >= 0 else "no alarm"
-        ax.set_title(f"{p['clip_id']}\n{sub}", fontsize=9)
+            sub = "risk stays below the threshold"
+        ax.set_title(f"{title}: {sub}", fontsize=12, loc="left")
         ax.set_ylim(0, 1.02 if col == "risk" else None)
-        ax.set_xlabel("time (s)")
-    for ax in axes.flat[len(picks):]:
+        ax.set_xlim(0, max(t.max(), 4.9))
+        ax.set_xlabel("time in clip (s)", fontsize=11)
+        ax.tick_params(labelsize=10)
+        ax.legend(loc="upper left", fontsize=9)
+    for ax in axes.flat[len(panels):]:
         ax.axis("off")
     for ax in axes[:, 0]:
-        ax.set_ylabel("scene score")
-    fig.suptitle("Scene score over time (dashed = τ, orange = crash, red dash-dot = first alarm)",
-                 color=INK, fontsize=10)
+        ax.set_ylabel("scene risk (0-1)", fontsize=11)
+    fig.suptitle("Typical clips from the test set (median of each group)", color=INK, fontsize=13)
     return _save(fig, path)
 
 
