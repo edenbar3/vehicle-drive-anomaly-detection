@@ -10,3 +10,4 @@ matplotlib>=3.8
 imageio-ffmpeg>=0.5     # H.264 mp4 output that browsers/PowerPoint can play
 streamlit>=1.35         # demo/app.py
 pytest>=8
+gdown>=5.2                # scripts/download_data.py (real data from Drive)

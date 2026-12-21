@@ -17,7 +17,7 @@ def frames_df(series: dict):
     return pd.DataFrame(rows, columns=["clip_id", "frame_id", "frame_score"])
 
 
-NO_SMOOTH = ScoringConfig(transform="none", smoothing="none")
+NO_SMOOTH = ScoringConfig(transform="none", smoothing="none", empty_frames="zero")
 
 
 def test_validate_drops_untracked_and_nan_and_checks_columns():
@@ -55,7 +55,7 @@ def test_frame_scores_max_topk_and_empty_clip():
     assert len(e) == 3 and (e["frame_score"] == 0).all()        # clip missing from detections
 
     topk = frame_scores(vs, meta, ScoringConfig(transform="none", smoothing="none",
-                                                frame_agg="topk", top_k=2))
+                                                empty_frames="zero", frame_agg="topk", top_k=2))
     assert topk.loc[(topk.clip_id == "a") & (topk.frame_id == 0), "frame_score"].item() == 2.5
 
 
@@ -131,3 +131,40 @@ def test_fit_params_and_score_split_end_to_end(tmp_path):
     assert (cl.loc[[f"vc{c}" for c in range(5)], "first_alarm_frame"] > 12).all()
     assert cl.loc["v_empty", "clip_score"] == 0 and cl.loc["v_empty", "first_alarm_frame"] == -1
     assert set(fr["clip_id"]) == set(val_meta["clip_id"])
+
+
+def test_empty_frames_hold_last_score_within_clip_only():
+    norm = Normalizer(0.0, 1.0, "none")
+    s = scores_df([("a", 1, 1, 2.0), ("a", 3, 1, 5.0), ("b", 2, 1, 1.0)])
+    meta = pd.DataFrame({"clip_id": ["a", "b", "empty"], "num_frames": [6, 3, 2]})
+    fr = frame_scores(vehicle_scores(s, norm), meta,
+                      ScoringConfig(transform="none", smoothing="none", empty_frames="hold"))
+    got = fr.groupby("clip_id")["frame_score"].apply(list)
+    assert got["a"] == [0, 2, 2, 5, 5, 5]       # held forward, 0 before the first score
+    assert got["b"] == [0, 0, 1]                # nothing carried over from clip a
+    assert got["empty"] == [0, 0]               # clip without any score stays 0
+
+
+def test_risk_mapping_threshold_is_half_and_median_train_frame_is_low():
+    from anomaly.scoring import fit_risk_scale
+    scale = fit_risk_scale(np.array([0.0, 1.0, 1.0, 2.0, 9.0]), tau=4.0, risk_at_median=0.1)
+    p = ScoringParams(config=ScoringConfig(), normalizer=Normalizer(0, 1, "none"), tau=4.0,
+                      risk_scale=scale)
+    assert p.risk(4.0) == pytest.approx(0.5)
+    assert p.risk(1.0) == pytest.approx(0.1)
+    r = p.risk([0, 2, 4, 6, 100])
+    assert np.all(np.diff(r) > 0) and 0 < r.min() and r.max() <= 1
+    assert fit_risk_scale(np.array([5.0]), tau=1.0, risk_at_median=0.1) == 1.0   # degenerate
+
+
+def test_score_split_adds_risk_columns_consistent_with_alarm():
+    rng = np.random.default_rng(1)
+    rows = [(f"c{c}", f, 1, rng.exponential() * (5 if c == 0 and f > 10 else 1))
+            for c in range(6) for f in range(20)]
+    meta = pd.DataFrame({"clip_id": [f"c{c}" for c in range(6)], "label": [1] + [0] * 5,
+                         "num_frames": 20})
+    params = fit_params(scores_df(rows), scores_df(rows), meta, ScoringConfig(), train_meta=meta)
+    vs, fr, cl = score_split(scores_df(rows), meta, params)
+    assert {"vehicle_risk"} <= set(vs) and {"risk"} <= set(fr) and {"clip_risk"} <= set(cl)
+    assert ((fr["risk"] > 0.5) == (fr["frame_score"] > params.tau)).all()
+    assert fr["risk"].between(0, 1).all()

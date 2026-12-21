@@ -1,0 +1,116 @@
+"""All paths and column names in one place.
+
+Default layout (section 4b of the project notes; everything under data/ and
+results/ is git-ignored):
+
+    data/videos_metadata.parquet                       labels, crash_start_frame, split
+    data/detections/{split}_detections.parquet         raw YOLO + ByteTrack boxes
+    data/features/features_{split}.parquet             member 2: Kalman box, velocity, TTC
+    data/videos/<rel_path>                             a few .mp4 clips for the demo
+    data/scores/scores_{split}.parquet                 member 3 (NN) output, when ready
+    data/scores_baseline/<scorer>/scores_{split}.parquet   cached baseline scores
+    data/fake/...                                      same layout, fake data (fallback only)
+    results/                                           metrics, figures, demo videos
+
+If the real metadata is missing but fake data exists, the fake data is used
+with a loud warning (``DataPaths.resolve``).
+"""
+from __future__ import annotations
+
+import warnings
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SPLITS = ("train", "val", "test")
+FPS = 10.0
+DT = 1.0 / FPS
+
+# --------------------------------------------------------------------------- #
+# Column names of member 2's features_{split}.parquet (inspected 21 Dec 2026).
+# Units: pixels, pixels/s, pixels/s^2, seconds. Lead columns are per FRAME
+# (repeated on every row of the frame).
+# --------------------------------------------------------------------------- #
+FEATURE_COLUMNS = {
+    "box_raw": ("x1", "y1", "x2", "y2"),          # raw YOLO box (corners)
+    "box_kf": ("kf_x", "kf_y", "kf_w", "kf_h"),   # Kalman-smoothed centre + size
+    "vel": ("vx", "vy", "vw", "vh"),              # d(kf_*)/dt, first row of a track = 0
+    "acc": ("ax", "ay"),                          # d(vx, vy)/dt, first row of a track = 0
+    "dt": "dt",                                   # seconds since the track's previous row
+    "speed": "speed",
+    "n_vehicles": "n_vehicles",
+    "lead_track": "lead_track_id",                # vehicle in front of the ego car
+    "lead_ttc": "lead_ttc",                       # = lead kf_h / lead vh, inf if not closing
+    "lead_expansion": "lead_expansion",
+    "min_ttc": "min_ttc",
+    "class_name": "class_name",
+}
+KEYS = ("clip_id", "frame_id", "track_id")
+
+
+@dataclass(frozen=True)
+class DataPaths:
+    data_dir: Path = ROOT / "data"
+    results_dir: Path = ROOT / "results"
+    fake: bool = False
+
+    # --- inputs -----------------------------------------------------------
+    @property
+    def metadata(self) -> Path:
+        return self.data_dir / "videos_metadata.parquet"
+
+    def detections(self, split: str) -> Path:
+        return self.data_dir / "detections" / f"{split}_detections.parquet"
+
+    def features(self, split: str) -> Path:
+        return self.data_dir / "features" / f"features_{split}.parquet"
+
+    @property
+    def videos_dir(self) -> Path:
+        return self.data_dir / "videos"
+
+    def video(self, rel_path: str) -> Path:
+        return self.videos_dir / rel_path
+
+    def nn_scores(self, split: str) -> Path:
+        return self.data_dir / "scores" / f"scores_{split}.parquet"
+
+    def baseline_scores(self, scorer: str, split: str) -> Path:
+        return self.data_dir / "scores_baseline" / scorer / f"scores_{split}.parquet"
+
+    # --- outputs ----------------------------------------------------------
+    @property
+    def demo_dir(self) -> Path:
+        return self.results_dir / "demo"
+
+    @property
+    def figures_dir(self) -> Path:
+        return self.results_dir / "figures"
+
+    def params(self, scorer: str | None = None) -> Path:
+        name = "scoring_params.json" if scorer is None else f"scoring_params_{scorer}.json"
+        return self.results_dir / name
+
+    # --- helpers ----------------------------------------------------------
+    def has_nn_scores(self) -> bool:
+        return all(self.nn_scores(s).exists() for s in SPLITS)
+
+    @classmethod
+    def resolve(cls, data_dir: Path | None = None, results_dir: Path | None = None,
+                quiet: bool = False) -> "DataPaths":
+        """Real data if present, else data/fake/ with a warning, else a clear error."""
+        data_dir = Path(data_dir) if data_dir else ROOT / "data"
+        results_dir = Path(results_dir) if results_dir else ROOT / "results"
+        real = cls(data_dir, results_dir)
+        if real.metadata.exists():
+            return real
+        fake = cls(data_dir / "fake", results_dir, fake=True)
+        if fake.metadata.exists():
+            if not quiet:
+                warnings.warn(f"{real.metadata} not found: using FAKE data from {fake.data_dir}. "
+                              "Run `python scripts/download_data.py` for the real data.",
+                              stacklevel=2)
+            return fake
+        raise SystemExit(f"{real.metadata} not found (needed for labels and crash_start_frame).\n"
+                         "Run `python scripts/download_data.py`, or for fake data "
+                         "`python scripts/make_fake_data.py`.")

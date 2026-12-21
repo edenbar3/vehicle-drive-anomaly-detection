@@ -2,122 +2,233 @@
 
     python -m anomaly.evaluate --split test
 
-Steps:
-  1. get ``raw_score`` for train, val and the requested split:
-       --source nn       read data/scores/scores_{split}.parquet (written by the NN)
-       --source baseline compute the Kalman baseline (cached in data/scores_baseline/)
-       --source auto     (default) nn if all three NN files exist, else baseline
-  2. fit the normalizer on TRAIN, choose tau on VAL normal clips, freeze both
-     (results/scoring_params.json);
-  3. score the split, compute metrics (results/metrics.json) and figures
-     (results/figures/), and save frame/clip scores for the demo.
+Scorers (where ``raw_score`` comes from):
+    kalman    Kalman residual on the raw detections        (anomaly/baseline.py)
+    features  acceleration / jerk / TTC on member 2's features (anomaly/feature_baseline.py)
+    nn        data/scores/scores_{split}.parquet from member 3's network
+
+``--scorer auto`` (default): if the NN files exist for train, val and test, the
+NN is used. Otherwise both baselines are run and the one that warns early for
+the most VAL crashes (at the val-chosen threshold; tie-break: val frame
+ROC-AUC) is used. Choosing on val, never on test, keeps the test numbers
+honest. Every available scorer is still evaluated on the split and compared
+in results/scorer_comparison.{csv,md}.
+
+For each scorer: the normaliser and the risk scale are fitted on TRAIN, tau on
+VAL normal clips, then frozen for the evaluated split.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
 from dataclasses import asdict
-from pathlib import Path
 
 import pandas as pd
 
 from anomaly import metrics as M
 from anomaly import plots
-from anomaly.baseline import compute_baseline_scores
+from anomaly.config import SPLITS, DataPaths
 from anomaly.scoring import ScoringConfig, ScoringParams, fit_params, score_split
 
-SPLITS = ["train", "val", "test"]
+SCORER_INFO = {
+    "kalman": "Baseline 1: Kalman-filter prediction residual on raw YOLO boxes",
+    "features": "Baseline 2: acceleration, jerk, velocity change and lead-vehicle TTC "
+                "(member 2's Kalman features)",
+    "nn": "Neural network trained on normal driving (member 3)",
+}
+SELECTION_METRIC = "pct_detected_before_crash"
+TIEBREAK_METRIC = "frame_roc_auc"
 
 
-def load_metadata(data_dir: Path) -> pd.DataFrame:
-    path = data_dir / "videos_metadata.parquet"
-    if not path.exists():
-        raise SystemExit(f"{path} not found. Download the Drive files into {data_dir}/ "
-                         "or run: python scripts/make_fake_data.py")
-    meta = pd.read_parquet(path)
+# --------------------------------------------------------------------------- #
+# Inputs
+# --------------------------------------------------------------------------- #
+def load_metadata(paths: DataPaths) -> pd.DataFrame:
+    if not paths.metadata.exists():
+        raise SystemExit(f"{paths.metadata} not found: it is required for labels and "
+                         "crash_start_frame. Run `python scripts/download_data.py`.")
+    meta = pd.read_parquet(paths.metadata)
     if "num_frames" not in meta:
         meta["num_frames"] = 0          # frame grid then falls back to the last scored frame
     return meta
 
 
-def resolve_source(source: str, scores_dir: Path) -> str:
-    if source != "auto":
-        return source
-    have_nn = all((scores_dir / f"scores_{s}.parquet").exists() for s in SPLITS)
-    return "nn" if have_nn else "baseline"
+def available_scorers(paths: DataPaths) -> list[str]:
+    out = []
+    if all(paths.detections(s).exists() for s in SPLITS):
+        out.append("kalman")
+    if all(paths.features(s).exists() for s in SPLITS):
+        out.append("features")
+    if paths.has_nn_scores():
+        out.append("nn")
+    return out
 
 
-def load_scores(split: str, source: str, data_dir: Path, scores_dir: Path,
-                baseline_dir: Path) -> pd.DataFrame:
-    if source == "nn":
-        path = scores_dir / f"scores_{split}.parquet"
+def load_scores(paths: DataPaths, scorer: str, split: str) -> pd.DataFrame:
+    if scorer == "nn":
+        path = paths.nn_scores(split)
         if not path.exists():
             raise SystemExit(f"{path} not found (expected NN output, see anomaly/README.md)")
         return pd.read_parquet(path)
-    if source == "baseline":
-        return compute_baseline_scores(data_dir, split, baseline_dir)
-    raise ValueError(f"unknown source {source!r}")
+    if scorer == "kalman":
+        from anomaly.baseline import compute_kalman_scores
+        return compute_kalman_scores(paths, split)
+    if scorer == "features":
+        from anomaly.feature_baseline import compute_feature_scores
+        return compute_feature_scores(paths, split)
+    raise ValueError(f"unknown scorer {scorer!r}")
 
 
-def fit_and_save_params(meta, source, data_dir, scores_dir, baseline_dir, cfg,
-                        params_path: Path) -> ScoringParams:
-    train = load_scores("train", source, data_dir, scores_dir, baseline_dir)
-    val = load_scores("val", source, data_dir, scores_dir, baseline_dir)
-    params = fit_params(train, val, meta[meta["split"] == "val"], cfg, source=source)
-    params.to_json(params_path)
+# --------------------------------------------------------------------------- #
+# One scorer
+# --------------------------------------------------------------------------- #
+def fit_scorer(paths: DataPaths, meta: pd.DataFrame, scorer: str,
+               cfg: ScoringConfig) -> ScoringParams:
+    params = fit_params(load_scores(paths, scorer, "train"), load_scores(paths, scorer, "val"),
+                        meta[meta["split"] == "val"], cfg, source=scorer,
+                        train_meta=meta[meta["split"] == "train"])
+    params.to_json(paths.params(scorer))
     return params
 
 
-def get_params(data_dir=Path("data"), scores_dir=Path("data/scores"),
-               baseline_dir=Path("data/scores_baseline"), results_dir=Path("results"),
-               source="auto", refit=False) -> ScoringParams:
-    """Load frozen params from results/, or fit them (used by the demo)."""
-    path = results_dir / "scoring_params.json"
-    if path.exists() and not refit:
-        return ScoringParams.from_json(path)
-    meta = load_metadata(data_dir)
-    return fit_and_save_params(meta, resolve_source(source, scores_dir), data_dir, scores_dir,
-                               baseline_dir, ScoringConfig(), path)
-
-
-def run(split: str, data_dir: Path, scores_dir: Path, baseline_dir: Path, results_dir: Path,
-        source: str, cfg: ScoringConfig, make_figures: bool = True) -> dict:
-    meta = load_metadata(data_dir)
-    source = resolve_source(source, scores_dir)
-    params = fit_and_save_params(meta, source, data_dir, scores_dir, baseline_dir, cfg,
-                                 results_dir / "scoring_params.json")
-
+def evaluate_split(paths, meta, scorer, params, split):
     split_meta = meta[meta["split"] == split]
-    scores = load_scores(split, source, data_dir, scores_dir, baseline_dir)
-    _, frames, clips = score_split(scores, split_meta, params)
-    k = cfg.alarm_k
-    m = M.compute_metrics(frames, clips, split_meta, params.tau, k)
+    _, frames, clips = score_split(load_scores(paths, scorer, split), split_meta, params)
+    m = M.compute_metrics(frames, clips, split_meta, params.tau, params.config.alarm_k)
+    return m, frames, clips
 
+
+def selection_key(val_metrics: dict):
+    a = val_metrics.get(SELECTION_METRIC)
+    b = val_metrics.get(TIEBREAK_METRIC)
+    return (-1 if a is None else a, -1 if b is None else b)
+
+
+# --------------------------------------------------------------------------- #
+# Main entry
+# --------------------------------------------------------------------------- #
+def run(split: str = "test", paths: DataPaths | None = None, scorer: str = "auto",
+        cfg: ScoringConfig | None = None, make_figures: bool = True) -> dict:
+    paths = paths or DataPaths.resolve()
+    cfg = cfg or ScoringConfig()
+    meta = load_metadata(paths)
+    avail = available_scorers(paths)
+    if not avail:
+        raise SystemExit("No scores can be computed: neither detections, features nor NN "
+                         "scores were found. Run `python scripts/download_data.py`.")
+    if scorer != "auto" and scorer not in avail:
+        raise SystemExit(f"scorer {scorer!r} not available (have: {avail})")
+
+    # Evaluate every available scorer on val (for selection) and on the split
+    rows, results = [], {}
+    for name in avail:
+        params = fit_scorer(paths, meta, name, cfg)
+        val_m = evaluate_split(paths, meta, name, params, "val")[0]
+        split_m, frames, clips = evaluate_split(paths, meta, name, params, split)
+        results[name] = (params, val_m, split_m, frames, clips)
+
+    if scorer != "auto":
+        used, rule = scorer, "chosen with --scorer"
+    elif "nn" in results:
+        used, rule = "nn", "NN scores found in data/scores/"
+    else:
+        used = max([s for s in results if s != "nn"], key=lambda s: selection_key(results[s][1]))
+        rule = (f"best baseline on VAL by '{SELECTION_METRIC}' "
+                f"(tie-break '{TIEBREAK_METRIC}')")
+
+    for name, (params, val_m, m, _, _) in results.items():
+        rows.append({
+            "scorer": name, "used": name == used,
+            "val_pct_warned_early": val_m[SELECTION_METRIC],
+            "val_frame_roc_auc": val_m["frame_roc_auc"],
+            f"{split}_frame_roc_auc": m["frame_roc_auc"], f"{split}_frame_ap": m["frame_ap"],
+            f"{split}_clip_roc_auc": m["clip_roc_auc"], f"{split}_clip_ap": m["clip_ap"],
+            f"{split}_false_alarm_rate": m["false_alarm_rate"],
+            f"{split}_alarms_per_min": m["false_alarms_per_minute"],
+            f"{split}_pct_warned_early": m["pct_detected_before_crash"],
+            f"{split}_tta_mean_s": m["tta_mean_s"], f"{split}_tta_median_s": m["tta_median_s"],
+            "tau": params.tau,
+        })
+
+    params, val_m, m, frames, clips = results[used]
+    split_meta = meta[meta["split"] == split]
     report = {
         "split": split,
-        "score_source": source,
-        "fake_data": (data_dir / "FAKE_DATA.txt").exists(),
+        "scorer": used,
+        "scorer_description": SCORER_INFO[used],
+        "scorer_selection": rule,
+        "score_source": used,                       # kept for backwards compatibility
+        "fake_data": paths.fake or (paths.data_dir / "FAKE_DATA.txt").exists(),
         "scoring_config": asdict(cfg),
         "normalizer": asdict(params.normalizer),
+        "risk_scale": params.risk_scale,
         "threshold_selection": f"tau chosen on val normal clips at target FAR "
-                               f"{cfg.target_far:.0%}, then frozen",
+                               f"{cfg.target_far:.0%}, then frozen; shown as risk 0.5",
+        "val_metrics_used_for_selection": {k: val_m[k] for k in
+                                           [SELECTION_METRIC, TIEBREAK_METRIC, "false_alarm_rate"]},
         **m,
     }
     if split == "val":
         report["warning"] = "tau was chosen on val: these val numbers are optimistic"
 
-    results_dir.mkdir(parents=True, exist_ok=True)
-    (results_dir / "metrics.json").write_text(json.dumps(report, indent=2))
-    frames.to_parquet(results_dir / f"frame_scores_{split}.parquet", index=False)
+    res = paths.results_dir
+    res.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(paths.params(used), paths.params())
+    comparison = pd.DataFrame(rows)
+    comparison.to_csv(res / "scorer_comparison.csv", index=False)
+    (res / "scorer_comparison.md").write_text(comparison_markdown(comparison, split))
+    for name, (_, _, mm, _, _) in results.items():
+        (res / f"metrics_{name}.json").write_text(json.dumps({"scorer": name, **mm}, indent=2))
+    frames.to_parquet(res / f"frame_scores_{split}.parquet", index=False)
     clips_i = M.add_clip_info(clips, split_meta)
-    clips_i.to_parquet(results_dir / f"clip_scores_{split}.parquet", index=False)
+    clips_i.to_parquet(res / f"clip_scores_{split}.parquet", index=False)
 
     if make_figures:
         fl = M.add_frame_labels(frames, split_meta)
-        report["figures"] = [str(p) for p in
-                             plots.make_all(fl, clips_i, report, results_dir / "figures")]
-        (results_dir / "metrics.json").write_text(json.dumps(report, indent=2))
+        report["figures"] = [str(p) for p in plots.make_all(fl, clips_i, report, paths.figures_dir)]
+    (res / "metrics.json").write_text(json.dumps(report, indent=2))
     return report
+
+
+def comparison_markdown(df: pd.DataFrame, split: str) -> str:
+    def f(x, pct=False, unit=""):
+        if x is None or pd.isna(x):
+            return "n/a"
+        return f"{x:.1%}" if pct else f"{x:.3f}{unit}"
+
+    lines = [f"# Scorer comparison ({split} split; threshold chosen on val)", "",
+             "| scorer | used | val % warned early | test frame ROC-AUC | frame AP | clip ROC-AUC "
+             "| clip AP | false alarm rate | alarms/min | % warned early | TTA mean | TTA median |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in df.to_dict("records"):
+        vp = r["val_pct_warned_early"]
+        tp = r[f"{split}_pct_warned_early"]
+        lines.append(
+            f"| {r['scorer']} | {'**yes**' if r['used'] else ''} | "
+            f"{'n/a' if vp is None or pd.isna(vp) else f'{vp:.1f}%'} | "
+            f"{f(r[f'{split}_frame_roc_auc'])} | {f(r[f'{split}_frame_ap'])} | "
+            f"{f(r[f'{split}_clip_roc_auc'])} | {f(r[f'{split}_clip_ap'])} | "
+            f"{f(r[f'{split}_false_alarm_rate'], pct=True)} | {f(r[f'{split}_alarms_per_min'])} | "
+            f"{'n/a' if tp is None or pd.isna(tp) else f'{tp:.1f}%'} | "
+            f"{f(r[f'{split}_tta_mean_s'], unit=' s')} | {f(r[f'{split}_tta_median_s'], unit=' s')} |")
+    lines += ["", "\"used\" = the scorer the demo uses (NN if present, else the best baseline on VAL)."]
+    return "\n".join(lines) + "\n"
+
+
+def get_params(paths: DataPaths | None = None, refit: bool = False) -> ScoringParams:
+    """Frozen params of the scorer in use, re-evaluating when needed.
+
+    Re-runs the evaluation if there are no params yet, if ``refit``, or if NN
+    scores have appeared since the last run (so the demo switches by itself).
+    """
+    paths = paths or DataPaths.resolve()
+    path = paths.params()
+    stale = path.exists() and paths.has_nn_scores() and \
+        ScoringParams.from_json(path).source != "nn"
+    if refit or stale or not path.exists():
+        run("test", paths, "auto", make_figures=True)
+    return ScoringParams.from_json(path)
 
 
 def _fmt(x, pct=False, unit=""):
@@ -127,33 +238,33 @@ def _fmt(x, pct=False, unit=""):
 
 
 def print_summary(r: dict) -> None:
-    print(f"\n=== {r['split']} split | scores: {r['score_source']}"
+    print(f"\n=== {r['split']} split | scorer: {r['scorer']} ({r['scorer_selection']})"
           f"{' | FAKE DATA' if r['fake_data'] else ''} ===")
-    print(f"clips {r['n_clips']}  frames {r['n_frames']}  tau {r['tau']:.3f}  k {r['alarm_k']}")
+    print(f"clips {r['n_clips']}  frames {r['n_frames']}  tau {r['tau']:.3f} (= risk 0.5)  "
+          f"k {r['alarm_k']}")
     print(f"Frame ROC-AUC {_fmt(r['frame_roc_auc'])}   Frame AP {_fmt(r['frame_ap'])}")
     print(f"Clip  ROC-AUC {_fmt(r['clip_roc_auc'])}   Clip  AP {_fmt(r['clip_ap'])}")
     print(f"False alarm rate {_fmt(r['false_alarm_rate'], pct=True)} of normal clips, "
           f"{_fmt(r['false_alarms_per_minute'])} alarms/min")
     pb = r["pct_detected_before_crash"]
-    print(f"Crashes detected before impact: {'n/a' if pb is None else f'{pb:.1f}%'}; "
+    print(f"Crashes warned before impact: {'n/a' if pb is None else f'{pb:.1f}%'}; "
           f"TTA mean {_fmt(r['tta_mean_s'], unit=' s')}, median {_fmt(r['tta_median_s'], unit=' s')}")
     for by, groups in r["breakdown"].items():
         for g, v in groups.items():
             p = v["pct_detected_before_crash"]
             print(f"  {by}={g:<8} n={v['n_crash_clips']:<4} clip AUC {_fmt(v['clip_roc_auc'])} "
-                  f"detected-before {'n/a' if p is None else f'{p:.0f}%'} "
+                  f"warned-early {'n/a' if p is None else f'{p:.0f}%'} "
                   f"TTA {_fmt(v['tta_mean_s'], unit=' s')}")
-    print("Saved results/metrics.json" + (" and results/figures/" if r.get("figures") else ""))
+    print("Saved results/metrics.json, results/scorer_comparison.md"
+          + (", results/figures/" if r.get("figures") else ""))
 
 
 def main():
     ap = argparse.ArgumentParser(description="Evaluate anomaly scores on a split")
     ap.add_argument("--split", choices=SPLITS[1:], default="test")
-    ap.add_argument("--source", choices=["auto", "nn", "baseline"], default="auto")
-    ap.add_argument("--data_dir", type=Path, default=Path("data"))
-    ap.add_argument("--scores_dir", type=Path, default=Path("data/scores"))
-    ap.add_argument("--baseline_dir", type=Path, default=Path("data/scores_baseline"))
-    ap.add_argument("--results_dir", type=Path, default=Path("results"))
+    ap.add_argument("--scorer", choices=["auto", "kalman", "features", "nn"], default="auto")
+    ap.add_argument("--data_dir", default=None)
+    ap.add_argument("--results_dir", default=None)
     d = ScoringConfig()
     ap.add_argument("--frame_agg", choices=["max", "topk"], default=d.frame_agg)
     ap.add_argument("--top_k", type=int, default=d.top_k)
@@ -167,9 +278,10 @@ def main():
     cfg = ScoringConfig(transform=d.transform, frame_agg=a.frame_agg, top_k=a.top_k,
                         smoothing=a.smoothing, smooth_window=a.smooth_window,
                         ema_alpha=a.ema_alpha, alarm_k=a.alarm_k, target_far=a.target_far)
-    report = run(a.split, a.data_dir, a.scores_dir, a.baseline_dir, a.results_dir, a.source, cfg,
-                 make_figures=not a.no_figures)
+    paths = DataPaths.resolve(a.data_dir, a.results_dir)
+    report = run(a.split, paths, a.scorer, cfg, make_figures=not a.no_figures)
     print_summary(report)
+    print("\n" + (paths.results_dir / "scorer_comparison.md").read_text())
 
 
 if __name__ == "__main__":

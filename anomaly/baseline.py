@@ -19,12 +19,11 @@ Output follows the interface in anomaly/README.md:
     clip_id, frame_id, track_id, raw_score
 
 CLI:
-    python -m anomaly.baseline --split test     # -> data/scores_baseline/scores_test.parquet
+    python -m anomaly.baseline --split test     # -> data/scores_baseline/kalman/scores_test.parquet
 """
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -133,31 +132,49 @@ def kalman_scores(
     return out.sort_values(["clip_id", "frame_id", "track_id"]).reset_index(drop=True)
 
 
-def compute_baseline_scores(data_dir: Path, split: str, out_dir: Path,
-                            force: bool = False) -> pd.DataFrame:
-    """Compute (or load the cached) baseline scores for one split."""
-    det_path = data_dir / f"{split}_detections.parquet"
-    out_path = out_dir / f"scores_{split}.parquet"
+def add_normalised_coords(det: pd.DataFrame, meta: pd.DataFrame) -> pd.DataFrame:
+    """Add x/y/w/h_norm from the image size in the metadata if the file lacks them.
+
+    (The real detection files have only pixel coordinates.)
+    """
+    if all(c in det for c in COORDS):
+        return det
+    size = meta[["clip_id", "img_width", "img_height"]]
+    det = det.merge(size, on="clip_id", how="left")
+    det["x_norm"] = det["x"] / det["img_width"]
+    det["y_norm"] = det["y"] / det["img_height"]
+    det["w_norm"] = det["w"] / det["img_width"]
+    det["h_norm"] = det["h"] / det["img_height"]
+    return det.drop(columns=["img_width", "img_height"])
+
+
+def compute_kalman_scores(paths, split: str, force: bool = False) -> pd.DataFrame:
+    """Kalman baseline scores for one split, cached in data/scores_baseline/kalman/."""
+    det_path = paths.detections(split)
+    out_path = paths.baseline_scores("kalman", split)
+    if not det_path.exists():
+        raise SystemExit(f"{det_path} not found (needed for the Kalman baseline)")
     if (not force and out_path.exists()
             and out_path.stat().st_mtime >= det_path.stat().st_mtime):
         return pd.read_parquet(out_path)
-    det = pd.read_parquet(det_path, columns=["clip_id", "frame_id", "track_id", "conf"] + COORDS)
+    det = pd.read_parquet(det_path)
+    det = add_normalised_coords(det, pd.read_parquet(paths.metadata))
     scores = kalman_scores(det)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     scores.to_parquet(out_path, index=False)
     return scores
 
 
 def main():
+    from anomaly.config import SPLITS, DataPaths
+
     ap = argparse.ArgumentParser(description="Kalman-residual baseline raw scores")
-    ap.add_argument("--split", choices=["train", "val", "test"], nargs="+",
-                    default=["train", "val", "test"])
-    ap.add_argument("--data_dir", type=Path, default=Path("data"))
-    ap.add_argument("--out_dir", type=Path, default=Path("data/scores_baseline"))
-    args = ap.parse_args()
-    for split in args.split:
-        s = compute_baseline_scores(args.data_dir, split, args.out_dir, force=True)
-        print(f"{split}: {len(s):,} scored rows -> {args.out_dir / f'scores_{split}.parquet'}")
+    ap.add_argument("--split", choices=SPLITS, nargs="+", default=list(SPLITS))
+    a = ap.parse_args()
+    paths = DataPaths.resolve()
+    for split in a.split:
+        s = compute_kalman_scores(paths, split, force=True)
+        print(f"{split}: {len(s):,} scored rows -> {paths.baseline_scores('kalman', split)}")
 
 
 if __name__ == "__main__":

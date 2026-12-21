@@ -10,13 +10,18 @@ run live in a car):
 1. Vehicle score: z = (log1p(raw) - mean_train) / std_train, clipped at 0.
    mean/std come from TRAIN windows only. z = 2 means "2 standard deviations
    more abnormal than typical normal driving".
-2. Frame score: max (or top-k mean) of the vehicle scores in the frame. Frames
-   with no scored vehicle get 0. Then a trailing moving average (or EMA) over a
+2. Frame score: max (or top-k mean) of the vehicle scores in the frame. A frame
+   with no scored vehicle keeps the previous frame's score ("hold": tracks are
+   often lost during the impact itself); before the first scored frame it is 0. Then a trailing moving average (or EMA) over a
    few frames removes single-frame spikes.
 3. Clip score: max of the frame scores.
 4. Alarm: fires at frame t when the frame score has been > tau for k
    consecutive frames (t-k+1 .. t). tau is chosen on VAL normal clips so that
    at most ``target_far`` of them raise an alarm, and then frozen for test.
+5. Risk (0-1, for display): risk = sigmoid((score - tau) / s). The threshold
+   is therefore always risk 0.5, and s is set so that the median frame of
+   normal TRAIN driving has risk ``risk_at_median`` (0.1). It is a monotone
+   transform, so AUCs and alarms are identical in score or risk units.
 """
 from __future__ import annotations
 
@@ -37,11 +42,13 @@ class ScoringConfig:
     transform: str = "log1p"   # "log1p" (for errors >= 0 with a long tail) or "none"
     frame_agg: str = "max"     # "max" or "topk"
     top_k: int = 2             # used when frame_agg == "topk"
+    empty_frames: str = "hold"  # frame with no scored vehicle: "hold" last score or "zero"
     smoothing: str = "ma"      # "ma" (trailing moving average), "ema" or "none"
     smooth_window: int = 3     # frames, for "ma"
     ema_alpha: float = 0.5     # for "ema"
     alarm_k: int = 3           # consecutive frames above tau
     target_far: float = 0.10   # max share of normal VAL clips allowed to alarm
+    risk_at_median: float = 0.10   # risk of the median normal TRAIN frame
 
 
 @dataclass
@@ -63,8 +70,14 @@ class ScoringParams:
     config: ScoringConfig
     normalizer: Normalizer
     tau: float
+    risk_scale: float = 1.0
     source: str = "unknown"
     fitted_on: dict = field(default_factory=dict)
+
+    def risk(self, score) -> np.ndarray:
+        """Map scores to a 0-1 risk; the alarm threshold tau maps to 0.5."""
+        z = (np.asarray(score, dtype=float) - self.tau) / self.risk_scale
+        return 1.0 / (1.0 + np.exp(-np.clip(z, -50, 50)))
 
     def to_json(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -74,8 +87,8 @@ class ScoringParams:
     def from_json(cls, path: Path) -> "ScoringParams":
         d = json.loads(Path(path).read_text())
         return cls(config=ScoringConfig(**d["config"]), normalizer=Normalizer(**d["normalizer"]),
-                   tau=float(d["tau"]), source=d.get("source", "unknown"),
-                   fitted_on=d.get("fitted_on", {}))
+                   tau=float(d["tau"]), risk_scale=float(d.get("risk_scale", 1.0)),
+                   source=d.get("source", "unknown"), fitted_on=d.get("fitted_on", {}))
 
 
 # --------------------------------------------------------------------------- #
@@ -158,6 +171,12 @@ def frame_scores(vs: pd.DataFrame, meta: pd.DataFrame, cfg: ScoringConfig) -> pd
     else:
         grid["frame_raw"] = np.nan
         grid["n_vehicles"] = 0
+    if cfg.empty_frames == "hold":
+        # Tracking often breaks during a crash (truncated boxes, camera shake), so a
+        # frame without scored vehicles keeps the previous frame's score (causal).
+        grid["frame_raw"] = grid.groupby("clip_id", sort=False)["frame_raw"].ffill()
+    elif cfg.empty_frames != "zero":
+        raise ValueError(f"unknown empty_frames {cfg.empty_frames!r}")
     grid["frame_raw"] = grid["frame_raw"].fillna(0.0)
     grid["n_vehicles"] = grid["n_vehicles"].fillna(0).astype("int32")
     grid = grid.sort_values(["clip_id", "frame_id"]).reset_index(drop=True)
@@ -236,22 +255,44 @@ def clip_scores(frames: pd.DataFrame, tau: float, k: int) -> pd.DataFrame:
 
 
 def score_split(scores: pd.DataFrame, meta: pd.DataFrame, params: ScoringParams):
-    """Full scoring of one split. Returns (vehicle_df, frame_df, clip_df)."""
+    """Full scoring of one split. Returns (vehicle_df, frame_df, clip_df).
+
+    Adds ``vehicle_risk``, ``risk`` (per frame) and ``clip_risk`` in 0-1 units.
+    """
     vs = vehicle_scores(scores, params.normalizer)
+    vs["vehicle_risk"] = params.risk(vs["vehicle_score"])
     fr = frame_scores(vs, meta, params.config)
+    fr["risk"] = params.risk(fr["frame_score"])
     fr["alarm"] = alarm_mask(fr, params.tau, params.config.alarm_k)
     cl = clip_scores(fr, params.tau, params.config.alarm_k)
+    cl["clip_risk"] = params.risk(cl["clip_score"])
     return vs, fr, cl
 
 
+def fit_risk_scale(train_frame_scores, tau: float, risk_at_median: float) -> float:
+    """s such that sigmoid((median_train - tau) / s) == risk_at_median."""
+    med = float(np.median(train_frame_scores)) if len(train_frame_scores) else 0.0
+    logit = np.log(risk_at_median / (1 - risk_at_median))          # negative for < 0.5
+    if tau - med <= 1e-6:                                            # degenerate: tau at/below median
+        return 1.0
+    return float((med - tau) / logit)
+
+
 def fit_params(train_scores: pd.DataFrame, val_scores: pd.DataFrame, val_meta: pd.DataFrame,
-               cfg: ScoringConfig | None = None, source: str = "unknown") -> ScoringParams:
-    """Fit the normalizer on train and tau on the normal clips of val."""
+               cfg: ScoringConfig | None = None, source: str = "unknown",
+               train_meta: pd.DataFrame | None = None) -> ScoringParams:
+    """Fit the normalizer on train, tau on the normal clips of val, the risk scale on train."""
     cfg = cfg or ScoringConfig()
     norm = fit_normalizer(train_scores, cfg.transform)
     val_frames = frame_scores(vehicle_scores(val_scores, norm), val_meta, cfg)
     normals = val_meta.loc[val_meta["label"] == 0, "clip_id"]
     tau = select_threshold(val_frames, normals, cfg.alarm_k, cfg.target_far)
-    return ScoringParams(config=cfg, normalizer=norm, tau=tau, source=source,
+    train_vs = vehicle_scores(train_scores, norm)
+    if train_meta is None:
+        train_meta = pd.DataFrame({"clip_id": train_vs["clip_id"].unique()})
+    train_frames = frame_scores(train_vs, train_meta, cfg)
+    scale = fit_risk_scale(train_frames["frame_score"].to_numpy(), tau, cfg.risk_at_median)
+    return ScoringParams(config=cfg, normalizer=norm, tau=tau, risk_scale=scale, source=source,
                          fitted_on={"normalizer": "train", "tau": "val (normal clips)",
+                                    "risk_scale": "train (median normal frame)",
                                     "n_val_normal_clips": int(len(normals))})

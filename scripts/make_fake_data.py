@@ -1,13 +1,15 @@
 """Generate realistic FAKE data with exactly the schema of the real CCD files.
 
-Use it until the real Parquet files from Google Drive are available. It writes
-into ``data/`` (git-ignored):
+It is only a fallback (tests, or working without the Drive data). It writes
+``data/fake/`` (git-ignored) in the same layout as the real data:
 
     videos_metadata.parquet
-    train_detections.parquet   (normal clips only)
-    val_detections.parquet     (normal + crash)
-    test_detections.parquet    (normal + crash)
-    detections.parquet         (all of the above)
+    detections/{train,val,test}_detections.parquet   (train = normal clips only)
+    features/features_{train,val,test}.parquet       (member-2-like Kalman features)
+    FAKE_DATA.txt                                    (marker)
+
+anomaly/config.py uses data/fake/ automatically, with a warning, only when the
+real data/videos_metadata.parquet is missing.
 
 How the fake world works (simple pinhole dashcam):
   * every vehicle has a lateral position X (m) and a distance Z (m) in front
@@ -26,7 +28,7 @@ How the fake world works (simple pinhole dashcam):
 Swap in the real files later: nothing downstream depends on this script.
 
 Usage:
-    python scripts/make_fake_data.py                 # ~450 clips, a few seconds
+    python scripts/make_fake_data.py                 # ~450 clips into data/fake/
     python scripts/make_fake_data.py --n_normal 3000 --n_crash 1500   # full size
 """
 from __future__ import annotations
@@ -274,21 +276,63 @@ def generate(n_normal: int = 300, n_crash: int = 150, seed: int = 42):
     return meta, per_split
 
 
+def make_features(det: pd.DataFrame, meta: pd.DataFrame) -> pd.DataFrame:
+    """Member-2-like features from fake detections (same column names as the real files).
+
+    Smoothing is a causal 3-frame mean instead of a real Kalman filter: good
+    enough for fake data. Velocity/acceleration are 0 on a track's first row,
+    like member 2's output.
+    """
+    d = det[det["track_id"] >= 0].sort_values(["clip_id", "track_id", "frame_id"]).copy()
+    d = d[d.groupby(["clip_id", "track_id"])["frame_id"].transform("size") >= 5]
+    g = d.groupby(["clip_id", "track_id"], sort=False)
+    for src, dst in [("x", "kf_x"), ("y", "kf_y"), ("w", "kf_w"), ("h", "kf_h")]:
+        d[dst] = g[src].transform(lambda v: v.rolling(3, min_periods=1).mean())
+    d["dt"] = (g["frame_id"].diff().fillna(1) * DT).astype(float)
+    for p, v in [("kf_x", "vx"), ("kf_y", "vy"), ("kf_w", "vw"), ("kf_h", "vh")]:
+        d[v] = (d.groupby(["clip_id", "track_id"], sort=False)[p].diff() / d["dt"]).fillna(0.0)
+    for v, a in [("vx", "ax"), ("vy", "ay"), ("vw", "aw"), ("vh", "ah")]:
+        d[a] = (d.groupby(["clip_id", "track_id"], sort=False)[v].diff() / d["dt"]).fillna(0.0)
+    d["speed"] = np.hypot(d["vx"], d["vy"])
+    d["n_vehicles"] = d.groupby(["clip_id", "frame_id"])["track_id"].transform("size")
+    width = d["clip_id"].map(meta.set_index("clip_id")["img_width"])
+    d["lead_cx_off"] = d["kf_x"] / width - 0.5
+    central = d[d["lead_cx_off"].abs() < 0.15]
+    lead = central.loc[central.groupby(["clip_id", "frame_id"])["kf_h"].idxmax()]
+    ttc = np.where(lead["vh"] > 0, lead["kf_h"] / lead["vh"].where(lead["vh"] > 0, 1), np.inf)
+    lead = pd.DataFrame({"clip_id": lead["clip_id"], "frame_id": lead["frame_id"],
+                         "lead_track_id": lead["track_id"], "lead_ttc": ttc,
+                         "lead_expansion": lead["vh"] / lead["kf_h"]})
+    d = d.drop(columns="lead_cx_off").merge(lead, on=["clip_id", "frame_id"], how="left")
+    d["lead_track_id"] = d["lead_track_id"].fillna(-1).astype("int64")
+    d["lead_ttc"] = d["lead_ttc"].fillna(np.inf)
+    d["lead_expansion"] = d["lead_expansion"].fillna(0.0)
+    own = np.where(d["vh"] > 0, d["kf_h"] / d["vh"].where(d["vh"] > 0, 1), 1e5)
+    d["min_ttc"] = pd.Series(own, index=d.index).groupby([d["clip_id"], d["frame_id"]]).transform("min")
+    cols = ["clip_id", "frame_id", "track_id", "class_id", "class_name", "conf",
+            "x1", "y1", "x2", "y2", "x", "y", "w", "h", "kf_x", "kf_y", "kf_w", "kf_h",
+            "vx", "vy", "vw", "vh", "dt", "ax", "ay", "aw", "ah", "speed", "n_vehicles",
+            "lead_track_id", "lead_expansion", "lead_ttc", "min_ttc"]
+    return d[cols].sort_values(["clip_id", "frame_id", "track_id"]).reset_index(drop=True)
+
+
 def write(out_dir: Path, meta: pd.DataFrame, per_split: dict[str, pd.DataFrame]) -> None:
-    out_dir.mkdir(parents=True, exist_ok=True)
+    """Write the fake data in the section-4b layout."""
+    (out_dir / "detections").mkdir(parents=True, exist_ok=True)
+    (out_dir / "features").mkdir(parents=True, exist_ok=True)
     meta.to_parquet(out_dir / "videos_metadata.parquet", index=False)
     for split, df in per_split.items():
-        df.to_parquet(out_dir / f"{split}_detections.parquet", index=False)
-    pd.concat(per_split.values(), ignore_index=True).to_parquet(
-        out_dir / "detections.parquet", index=False)
-    marker = out_dir / "FAKE_DATA.txt"
-    marker.write_text("The Parquet files in this folder were generated by "
-                      "scripts/make_fake_data.py. Replace them with the real Drive files.\n")
+        df.to_parquet(out_dir / "detections" / f"{split}_detections.parquet", index=False)
+        make_features(df, meta).to_parquet(out_dir / "features" / f"features_{split}.parquet",
+                                           index=False)
+    (out_dir / "FAKE_DATA.txt").write_text(
+        "Generated by scripts/make_fake_data.py. Only used when the real "
+        "data/videos_metadata.parquet is missing.\n")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--out_dir", type=Path, default=Path("data"))
+    ap.add_argument("--out_dir", type=Path, default=Path("data/fake"))
     ap.add_argument("--n_normal", type=int, default=300)
     ap.add_argument("--n_crash", type=int, default=150)
     ap.add_argument("--seed", type=int, default=42)

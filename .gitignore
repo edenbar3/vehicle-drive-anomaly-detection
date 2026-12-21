@@ -21,7 +21,4 @@ data/*
 # Outputs of anomaly/ and demo/
 results/
 
-# Personal notes for Claude Code
-Claude.md
-CLAUDE.md
 .pytest_cache/

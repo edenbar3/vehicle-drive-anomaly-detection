@@ -64,20 +64,21 @@ def plot_pr(fl: pd.DataFrame, ci: pd.DataFrame, m: dict, path: Path):
     return _save(fig, path)
 
 
-def plot_clip_hist(ci: pd.DataFrame, tau: float, path: Path):
+def plot_clip_hist(ci: pd.DataFrame, path: Path):
+    """Clip risk (0-1) for normal vs crash clips; the alarm threshold is risk 0.5."""
+    col = "clip_risk" if "clip_risk" in ci else "clip_score"
     fig, ax = plt.subplots(figsize=(6, 3.6))
-    hi = np.nanpercentile(ci["clip_score"], 99.5) if len(ci) else 1
-    bins = np.linspace(0, max(hi, tau * 1.2, 1e-3), 40)
+    bins = np.linspace(0, 1, 26)
     for lab, color, name in [(0, BLUE, "Normal clips"), (1, ORANGE, "Crash clips")]:
-        v = ci.loc[ci["label"] == lab, "clip_score"].clip(upper=bins[-1])
+        v = ci.loc[ci["label"] == lab, col]
         if len(v):
             ax.hist(v, bins=bins, histtype="step", lw=2, color=color, density=True,
                     label=f"{name} (n={len(v)})")
-    ax.axvline(tau, color=INK, ls="--", lw=1.2)
-    ax.text(tau, ax.get_ylim()[1] * 0.95, f"  τ = {tau:.2f}", color=INK, va="top")
-    ax.set(xlabel="Clip score (max smoothed frame score)", ylabel="Density",
-           title="Clip score distribution")
-    ax.legend(loc="upper right")
+    ax.axvline(0.5, color=INK, ls="--", lw=1.2)
+    ax.text(0.5, ax.get_ylim()[1] * 0.95, "  alarm threshold", color=INK, va="top")
+    ax.set(xlabel="Clip risk (highest frame risk in the clip)", ylabel="Density", xlim=(0, 1),
+           title="Clip risk: normal vs crash")
+    ax.legend(loc="upper left")
     return _save(fig, path)
 
 
@@ -99,9 +100,9 @@ def plot_tta_far(curve: list[dict], m: dict, path: Path):
     return _save(fig, path)
 
 
-def plot_examples(fl: pd.DataFrame, ci: pd.DataFrame, tau: float, path: Path, n_crash: int = 4,
+def plot_examples(fl: pd.DataFrame, ci: pd.DataFrame, path: Path, n_crash: int = 4,
                   n_normal: int = 2):
-    """Score-over-time small multiples: early / late / missed crashes + normal clips."""
+    """Risk-over-time small multiples: early / late / missed crashes + normal clips."""
     crash = ci[(ci["label"] == 1) & (ci["crash_start_frame"] >= 0)].sort_values("warning_s")
     picks = []
     det = crash[crash["detected_before"]]
@@ -123,14 +124,16 @@ def plot_examples(fl: pd.DataFrame, ci: pd.DataFrame, tau: float, path: Path, n_
     nrow = int(np.ceil(len(picks) / ncol))
     fig, axes = plt.subplots(nrow, ncol, figsize=(4 * ncol, 2.8 * nrow), sharey=True,
                              squeeze=False)
-    ymax = max(tau * 1.6, fl[fl["clip_id"].isin([p["clip_id"] for p in picks])]["frame_score"].max())
+    col = "risk" if "risk" in fl else "frame_score"
+    thr = 0.5 if col == "risk" else None
     for ax, p in zip(axes.flat, picks):
         f = fl[fl["clip_id"] == p["clip_id"]]
         t = f["frame_id"] * DT
         is_crash = p["label"] == 1
         color = ORANGE if is_crash else BLUE
-        ax.plot(t, f["frame_score"], color=color)
-        ax.axhline(tau, color=INK2, ls="--", lw=1)
+        ax.plot(t, f[col], color=color)
+        if thr is not None:
+            ax.axhline(thr, color=INK2, ls="--", lw=1)
         if is_crash:
             cs = p["crash_start_frame"] * DT
             ax.axvspan(cs, t.max() + DT, color=ORANGE, alpha=0.10, lw=0)
@@ -145,7 +148,7 @@ def plot_examples(fl: pd.DataFrame, ci: pd.DataFrame, tau: float, path: Path, n_
         else:
             sub = "false alarm" if p["first_alarm_frame"] >= 0 else "no alarm"
         ax.set_title(f"{p['clip_id']}\n{sub}", fontsize=9)
-        ax.set_ylim(0, ymax * 1.05)
+        ax.set_ylim(0, 1.02 if col == "risk" else None)
         ax.set_xlabel("time (s)")
     for ax in axes.flat[len(picks):]:
         ax.axis("off")
@@ -157,12 +160,11 @@ def plot_examples(fl: pd.DataFrame, ci: pd.DataFrame, tau: float, path: Path, n_
 
 
 def make_all(fl, ci, metrics: dict, fig_dir: Path) -> list[Path]:
-    tau = metrics["tau"]
     paths = [
         plot_roc(fl, ci, metrics, fig_dir / "roc.png"),
         plot_pr(fl, ci, metrics, fig_dir / "pr.png"),
-        plot_clip_hist(ci, tau, fig_dir / "clip_score_hist.png"),
+        plot_clip_hist(ci, fig_dir / "clip_risk_hist.png"),
         plot_tta_far(metrics["tta_vs_far_curve"], metrics, fig_dir / "tta_vs_far.png"),
-        plot_examples(fl, ci, tau, fig_dir / "score_over_time_examples.png"),
+        plot_examples(fl, ci, fig_dir / "risk_over_time_examples.png"),
     ]
     return [p for p in paths if p is not None]

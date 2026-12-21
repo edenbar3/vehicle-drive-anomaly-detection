@@ -1,19 +1,44 @@
 # Anomaly scoring, metrics and demo (member 4)
 
 This part takes a per-vehicle "abnormality" value from any model and turns it
-into scores, alarms, metrics and a demo video. It does not run YOLO and does
-not need a GPU.
+into a 0–1 risk, alarms, metrics and a demo video. It does not run YOLO and
+does not need a GPU.
 
 ```
-detections (Parquet) ──► raw_score per vehicle per frame   (baseline.py now, ale's NN later)
-                    ──► vehicle score  (normalised on TRAIN)
-                    ──► frame score    (max over vehicles, causal smoothing)
-                    ──► alarm          (score > τ for k frames in a row, τ chosen on VAL)
-                    ──► clip score     (max frame score)
-                    ──► metrics.json + figures/   and   demo videos
+detections / member 2 features / NN ──► raw_score per vehicle per frame   (3 scorers, below)
+                                    ──► vehicle score  (normalised on TRAIN)
+                                    ──► scene score    (max over vehicles, hold, causal smoothing)
+                                    ──► alarm          (score > τ for 3 frames in a row, τ chosen on VAL)
+                                    ──► risk 0–1       (τ = 0.5; median normal train frame = 0.1)
+                                    ──► metrics.json, scorer_comparison.md, figures/, demo videos
 ```
 
-## Interface with the neural network (please confirm, ale)
+## Results on the real CCD test split (21 Dec 2026)
+
+1,500 test clips (300 normal, 1,200 crash). τ was chosen on val (≤ 10 % of
+normal val clips alarm) and frozen. The demo uses the feature baseline: it
+warned more val crashes early than the Kalman baseline.
+
+| scorer | frame ROC-AUC | frame AP | clip ROC-AUC | clip AP | false alarm rate | alarms/min | crashes warned early | warning mean / median |
+|---|---|---|---|---|---|---|---|---|
+| Kalman baseline | 0.583 | 0.274 | 0.526 | 0.802 | 10.0 % | 1.56 | 7.7 % | 1.48 s / 1.50 s |
+| **Feature baseline (used)** | **0.640** | **0.294** | **0.584** | **0.838** | 10.3 % | 1.40 | **12.8 %** | 1.51 s / 1.50 s |
+
+How to read these honestly (worth saying in the exam):
+- **They are weak baselines.** Raising an alarm at random times, as often as
+  on normal clips, would warn 6.3 % of crashes early. The feature baseline
+  warns 12.8 %, about 2× chance.
+- **Frame ROC-AUC is confounded in CCD.** Crashes always start at frames
+  30–49, so the frame number alone scores AUC 0.94. Clip-level metrics and
+  warning time are the fairer view.
+- **Night and snow are hardest:** clip AUC 0.40 (night) and 0.49 (snow) vs
+  0.61 (day). Ego-involved crashes are warned more often (17 % vs 8 %).
+- **56 test crash clips have no rows in member 2's features** (all their
+  tracks were filtered out). They count as missed, never dropped.
+- The full numbers are in `results/metrics.json` and
+  `results/scorer_comparison.md`.
+
+## Interface with the neural network (member 3)
 
 The NN writes one file per split to **`data/scores/scores_{split}.parquet`**
 (`split` ∈ `train`, `val`, `test`):
@@ -26,189 +51,172 @@ The NN writes one file per split to **`data/scores/scores_{split}.parquet`**
 | `raw_score` | float | higher = more abnormal (e.g. reconstruction or prediction error, ≥ 0) |
 
 Rules:
-- One row per (clip, frame, track) that the model scored. Frames or vehicles
-  the model could not score (short tracks, first frames of a window) are
-  simply left out. Missing rows count as "nothing abnormal".
+- One row per (clip, frame, track) that the model scored. Unscored frames or
+  vehicles are simply left out.
 - Scores must be **causal**: a window ending at frame t only uses frames ≤ t.
-  Otherwise the warning time would be cheating.
-- Train scores must come from the normal train clips the model was trained
-  on. They are only used to learn what a normal score looks like.
-- Clips with no detections need no rows. The scorer still gives them frame
-  score 0, so they never alarm.
+- Train scores come from the normal train clips. They are only used to learn
+  what a normal score looks like.
+- Clips with no rows get score 0 and stay in every metric.
 
-As soon as all three files exist, `--source auto` (the default) uses them
-instead of the baseline. `--source nn` forces them.
+**Automatic switch:** as soon as all three files exist, the NN is used
+everywhere with no flag needed. `python -m anomaly.evaluate`, the demo
+renderer and the dashboard all detect the files, re-fit τ and the risk scale
+on the NN scores, re-render the videos, and state "Neural network" as the
+scorer. The baselines stay in the comparison table.
 
 ## Setup
 
 ```bash
-# Python 3.12 (3.11 is not installed on this machine; 3.12 runs the same code)
-python3.12 -m venv .venv      # any Python 3.11/3.12 interpreter
-.venv\Scripts\activate         # Windows   (source .venv/bin/activate on macOS/Linux)
+python3.12 -m venv .venv               # any Python 3.11/3.12
+.venv\Scripts\activate                  # Windows (PowerShell: .venv\Scripts\Activate.ps1)
 pip install -r requirements-anomaly.txt
+python scripts/download_data.py         # real data from member 2's Drive (re-runnable)
+python scripts/check_data.py            # shapes, splits, empty clips
 ```
 
-`requirements-anomaly.txt` is `requirements.txt` without ultralytics/torch,
-plus matplotlib, imageio-ffmpeg, streamlit and pytest. To run the YOLO
-pipeline as well, also `pip install -r requirements.txt`.
+`download_data.py` fetches the files one by one by Drive id:
+`videos_metadata.parquet`, the three detection files, and the `features/`
+folder. It never downloads the 4,500 videos, `checkpoints/`, `downloads/` or
+the notebook. The videos only exist on Drive inside `Crash-1500.zip` (0.8 GB)
+and `Normal.zip` (6.4 GB). The script reads just the zip index over HTTP
+range requests and copies out the 5 demo clips (about 12 MB of traffic). If
+Google blocks a download, it stops and prints which file to fetch by hand and
+where to put it.
 
-### Data
+### Data layout (all git-ignored; paths live in `anomaly/config.py`)
 
-Download these files from the team Drive folder into `data/` (git-ignored):
-
-- `videos_metadata.parquet`
-- `train_detections.parquet`
-- `val_detections.parquet`
-- `test_detections.parquet`
-- (optional) `detections.parquet`: everything combined; not used by this code
-- (optional, for real demo videos) the clips you want to show, at
-  `data/videos/<rel_path>`, e.g. `data/videos/Crash-1500/000123.mp4`,
-  `data/videos/Normal/000456.mp4`
-
-Until then, generate fake data with the same schema:
-
-```bash
-python scripts/make_fake_data.py          # writes data/*.parquet + data/FAKE_DATA.txt
-python scripts/check_data.py              # shapes, columns, split counts, empty clips
+```
+data/videos_metadata.parquet
+data/detections/{train,val,test}_detections.parquet
+data/features/features_{split}.parquet, clip_summary_{split}.parquet (unused here)
+data/videos/{Normal,Crash-1500}/<id>.mp4     # only the 5 demo clips
+data/scores/scores_{split}.parquet           # NN output, when ready
+data/scores_baseline/{kalman,features}/      # cached baseline scores
+data/fake/...                                # fake data, same layout (fallback only)
 ```
 
-When the real files arrive, delete `data/FAKE_DATA.txt`, `data/scores_baseline/`
-and `results/`, then copy the real files into `data/`.
+If `data/videos_metadata.parquet` is missing but `data/fake/` exists, the code
+uses the fake data with a warning. The tests build their own fake data in a
+temporary folder and never touch `data/`.
 
 ## Run
 
 ```bash
-python -m anomaly.evaluate --split test            # metrics + figures
-python -m demo.render_clip --clip_id Crash_000028  # one demo video
-python -m demo.render_clip --pick                  # choose + render 4 demo clips
-streamlit run demo/app.py                          # player for the live demo
-python -m pytest                                   # tests
+python -m anomaly.evaluate --split test     # both baselines (+NN), comparison, metrics, figures
+python -m demo.render_clip --pick           # choose the 5 typical demo clips (test split)
+python scripts/download_data.py             # fetch the videos of the picked clips
+python -m demo.render_clip --pick           # render them on the real video
+streamlit run demo/app.py                   # dashboard: Live demo / Results / Pipeline
+python -m pytest                            # 30 tests
 ```
 
-Useful options for `anomaly.evaluate`: `--source {auto,nn,baseline}`,
-`--frame_agg {max,topk} --top_k 2`, `--smoothing {ma,ema,none}`,
-`--smooth_window 3`, `--alarm_k 3`, `--target_far 0.1`.
-`python -m anomaly.baseline` precomputes only the baseline scores.
+`anomaly.evaluate` options: `--scorer {auto,kalman,features,nn}`,
+`--frame_agg {max,topk}`, `--smoothing {ma,ema,none}`, `--alarm_k 3`,
+`--target_far 0.1`.
 
-Outputs (all in `results/`, git-ignored):
+Outputs (in `results/`, git-ignored):
 
 | file | content |
 |---|---|
-| `metrics.json` | all metrics, breakdowns, the τ sweep and the config used |
-| `scoring_params.json` | the frozen normaliser (train) and τ (val), reused by the demo |
-| `frame_scores_{split}.parquet`, `clip_scores_{split}.parquet` | per-frame / per-clip scores and alarms |
-| `figures/roc.png`, `pr.png` | frame- and clip-level ROC / precision-recall |
-| `figures/clip_score_hist.png` | normal vs crash clip scores with τ |
-| `figures/tta_vs_far.png` | warning time and % warned crashes vs false alarm rate as τ changes |
-| `figures/score_over_time_examples.png` | scene score over time for early / missed crashes and normal clips |
-| `demo/<clip_id>.mp4` + `.png` | demo video (H.264) and a poster frame for the slides |
-| `demo/clips.json` | the clips chosen by `--pick` |
+| `metrics.json` | all metrics of the scorer in use, breakdowns, τ sweep, config, selection rule |
+| `metrics_{scorer}.json` | the same per scorer |
+| `scorer_comparison.{csv,md}` | baselines (and NN) side by side, val selection metric included |
+| `scoring_params.json` | frozen normaliser, τ and risk scale of the scorer in use (per scorer: `scoring_params_{scorer}.json`) |
+| `frame_scores_test.parquet`, `clip_scores_test.parquet` | per-frame / per-clip score, risk and alarms |
+| `figures/` | `roc.png`, `pr.png`, `tta_vs_far.png`, `clip_risk_hist.png`, `risk_over_time_examples.png` |
+| `demo/<clip>.mp4 / .png / .json` | demo video (H.264), poster frame, how it was rendered |
+| `demo/clips.json` | the clips chosen by `--pick`, with their role |
 
 ## Files
 
 | file | what it does |
 |---|---|
-| `baseline.py` | placeholder `raw_score`: constant-velocity Kalman filter on each box, score = normalised innovation squared (how surprised the filter is by where the box actually is) |
-| `scoring.py` | raw → vehicle → frame → clip scores, causal smoothing, k-consecutive-frames alarm, τ selection |
+| `config.py` | all paths (section-4b layout) and **member 2's feature column names** |
+| `baseline.py` | baseline 1: constant-velocity Kalman filter on raw boxes, score = normalised innovation squared |
+| `feature_baseline.py` | baseline 2: acceleration, jerk, velocity change and lead-vehicle TTC from member 2's features |
+| `scoring.py` | raw → vehicle → frame → clip scores, hold + causal smoothing, alarm rule, τ selection, 0–1 risk |
 | `metrics.py` | frame/clip ROC-AUC and AP, false alarm rate, alarms/min, time-to-accident, breakdowns, τ sweep |
 | `plots.py` | report figures |
-| `evaluate.py` | CLI that ties it all together |
-| `../demo/render_clip.py` | risk-coloured boxes + live score graph + alarm banner → mp4. Draws a synthetic road scene if the .mp4 is missing |
-| `../demo/app.py` | Streamlit player |
-| `../scripts/make_fake_data.py`, `check_data.py` | fake data and data checks |
+| `evaluate.py` | runs all scorers, picks the default on val, writes everything |
+| `../demo/render_clip.py` | Kalman boxes coloured by risk + live risk graph + alarm banner → mp4 |
+| `../demo/app.py` | Streamlit dashboard |
+| `../scripts/download_data.py`, `check_data.py`, `make_fake_data.py` | data download, checks, fake fallback |
 
 ## Decisions (and why)
 
-**Environment and repo**
-- Python **3.12.7** instead of 3.11: 3.11 is not installed and 3.12 is
-  compatible with every dependency. ultralytics/torch are not installed, as
-  nothing here runs YOLO. `data_pipeline/` is untouched.
-- `.gitignore` now ignores `data/*` (except `data/sample/`), `results/` and
-  `Claude.md`. Before, the train/val/test Parquet files were not ignored.
+**Data**
+- The real detection files have only pixel coordinates (no `*_norm`). The
+  Kalman baseline normalises with `img_width`/`img_height` from the metadata
+  (sizes are 1280×720, 960×720 and 640×360).
+- Member 2's feature columns, as inspected: Kalman box `kf_x, kf_y, kf_w,
+  kf_h`; velocities `vx, vy, vw, vh` (px/s); accelerations `ax, ay`
+  (px/s²); `dt`; per-frame lead-vehicle columns `lead_track_id`, `lead_ttc`
+  (= lead `kf_h / vh` in s, `inf` when not closing) and `min_ttc`. They are
+  mapped once in `config.FEATURE_COLUMNS`. `clip_summary_*` is not used.
+- Clips without rows: 54 in the detections (as reported), 198 in the
+  features (member 2's filtering). All are scored 0 and kept.
 
-**Baseline**
-- Kalman filter per coordinate (x, y, w, h) with a [position, velocity]
-  state, dt = 0.1 s. Errors are measured in **box heights**, so a jump counts
-  the same for near and far cars. Score = sum of NIS over the 4 coordinates.
-- Rows with `track_id == -1` and tracks with < 5 detections are dropped.
-  The first 2 detections of a track are not scored, because the velocity is
-  unknown until then. Missed frames inside a track are handled as
-  predict-only steps.
-- Fully vectorised over tracks (one loop over time), so the whole test
-  split takes well under a second.
+**Baselines**
+- *Kalman residual* (unchanged): surprise of a constant-velocity filter, in
+  box heights, 2-frame warm-up.
+- *Feature score*: 5 components per vehicle per frame, all in box heights
+  so that distance does not matter. They are |a|, jerk, |Δv| over 0.3 s,
+  1/TTC of the lead vehicle, and the rise of 1/TTC over 0.3 s (TTC falling).
+  Each is `log1p` → z-score with **train-only** mean/std → clipped at 0. The
+  5 are summed with equal weights (no tuning).
+- Feature warm-up = **8 rows per track**. Member 2's filter starts every
+  track at zero velocity. With a 2-row warm-up, half of all alarms fired at
+  0.7 s, in normal and crash clips alike (start-up transients). 8 was chosen
+  on **val** among 2/4/6/8/10/12, with the same rule as below.
+- **Default scorer = best on val**: highest % of val crashes warned early at
+  the val τ, tie-break val frame ROC-AUC. It is never chosen on test. The
+  NN, when present, replaces both.
 
 **Scoring**
-- Vehicle score = `(log1p(raw) − mean) / std`, with mean and std from
-  **train** only, clipped at 0. Errors have a long tail, so `log1p` keeps a
-  few huge values from dominating. Clipping at 0 because only "more abnormal
-  than usual" matters, and it makes "no vehicle" (0) a neutral value.
-- Frame score = **max** over vehicles. One dangerous vehicle is enough to
-  make the scene dangerous. `topk` is available.
-- Smoothing = **trailing** moving average over 3 frames. It is causal, so
-  the alarm could run live. A centred window would peek into the future and
-  inflate the warning time.
-- Alarm = frame score > τ for **k = 3** consecutive frames (0.3 s). The
-  alarm time is the frame where the third frame arrives (causal).
-- τ = the smallest value such that at most **10 %** of **normal val clips**
-  raise an alarm (`--target_far`). It is fitted once and frozen for test,
-  and saved in `results/scoring_params.json`.
-- Clips with no detections, or missing from the scores file, get frame
-  score 0 on every frame. They never alarm and are still counted in every
-  metric.
+- Vehicle score: `(log1p(raw) − mean) / std` from train, clipped at 0.
+- Scene score: max over vehicles. **Frames with no scored vehicle hold the
+  previous score** (0 before the first one). On real data, 51 % of
+  post-crash frames have no scored vehicle, against 13 % of normal frames
+  (55 % vs 25 % with the final 8-row feature warm-up).
+  Tracking breaks at impact, so "no vehicle = 0 risk" was exactly wrong
+  there and pushed frame AUC below 0.5. "hold" vs "zero" was chosen on val:
+  frame AUC 0.39 → 0.57 to 0.59 for both baselines.
+- Trailing 3-frame moving average (causal). Alarm after 3 consecutive frames
+  above τ. τ = smallest value with ≤ 10 % of **normal val clips** alarming.
+- **Risk** = `sigmoid((score − τ)/s)`, so the threshold is always 0.5, with
+  `s` set so the median normal **train** frame has risk 0.1. It uses no
+  crash labels, and since it is monotone, AUCs and alarms are unchanged.
 
-**Metrics**
-- Frame ground truth: positive = crash clip and `frame_id ≥ crash_start_frame`.
-  Pre-crash frames of crash clips count as **negatives**, because the crash
-  has not happened yet. Crash clips with `crash_start_frame == -1` count for
-  clip AUC but are left out of TTA.
-- Frame metrics use the smoothed frame score.
-- "Detected before crash" = first alarm frame < `crash_start_frame`. TTA =
-  `(crash_start_frame − first_alarm_frame) × 0.1 s`, averaged over those
-  clips only. `pct_detected_any_time` also counts alarms after the crash
-  start. An early alarm in a crash clip can be unrelated to the crash; CCD
-  gives no way to tell.
-- False alarm rate = share of normal clips with ≥ 1 alarm. Alarms per minute
-  counts alarm *onsets* (rising edges) per minute of normal video.
-- Breakdowns: normal CCD clips have no timing/weather labels ("Unknown").
-  Each group therefore compares **that group's crash clips against all
-  normal clips** (clip AUC, frame AUC/AP, TTA, % detected).
-  `ego_involve` is broken down too.
-- TTA-vs-FAR curve: τ sweeps 40 quantiles of the clip alarm levels on the
-  evaluated split, re-applying the k-frame rule each time. This is a
-  reporting curve; the operating point stays the val-chosen τ.
+**Metrics** (unchanged)
+- Frame positives = crash-clip frames ≥ `crash_start_frame`. Pre-crash frames
+  are negatives.
+- "Warned early" = first alarm before `crash_start_frame`. Warning time =
+  `(crash_start_frame − first_alarm) × 0.1 s`. An early alarm can be
+  unrelated to the crash; the chance level above shows how much of that is
+  luck.
+- Breakdowns compare each group's crash clips with **all** normal clips:
+  CCD normal clips have no timing/weather labels.
 
 **Demo**
-- Box colour: green (score 0) → yellow (τ/2) → red (≥ τ), with track ID and
-  score. Grey thin boxes are vehicles that are not scored yet (warm-up or no
-  track).
-- The graph shows the score only up to the current frame (live), the
-  dashed τ line, the ground-truth crash region from the start (so the
-  audience can see the warning coming), and the first alarm with
-  "X s BEFORE crash".
-- Without the real .mp4, a synthetic road scene is drawn from the
-  detections and labelled "SYNTHETIC VIDEO" on every frame.
-- `--pick` picks *typical* clips, not the best ones: the median warning
-  time among detected crashes for day, night and rain/snow, plus a
-  median-score normal clip without an alarm.
-- Videos are H.264 via imageio-ffmpeg, so they play in the browser
-  (Streamlit) and in PowerPoint. Without imageio-ffmpeg it falls back to
-  OpenCV mp4v.
-
-**Fake data** (`scripts/make_fake_data.py`)
-- Pinhole-camera road world: CCD-like 1280×720, 50 frames, 10 FPS. Real
-  split proportions (train normal only, crashes 20/80 val/test). About 1.2 %
-  empty clips (at least 2 per split), about 0.5 % `track_id == -1`, missed
-  frames, rare ID switches. More detector noise at night and in rain/snow.
-  Normal clips are labelled timing/weather "Unknown", like the real ones.
-- Crash clips: 0.3–1.5 s before `crash_start_frame`, one vehicle (two if
-  the ego car is not involved) swerves or brakes, then moves erratically
-  after the impact. The signal strength is random, so some crashes are
-  nearly invisible. Some normal clips contain harmless lane changes or brakes
-  (source of false alarms). Numbers on fake data say nothing about the real
-  model.
+- Boxes are member 2's **Kalman-smoothed** boxes, coloured by vehicle risk
+  (green 0 → yellow 0.25 → red ≥ 0.5). Raw detections that member 2
+  filtered out are drawn thin and grey.
+- The graph is on the 0–1 risk scale with the threshold at 0.5. The
+  ground-truth crash start is visible from the beginning, the first alarm is
+  marked with "X s BEFORE crash", and missed crashes say so.
+- `--pick` takes from the **test** split 2 normal clips (median risk), a
+  night and a rain/snow crash (median risk, whatever the outcome; both are
+  missed with this baseline), and one day crash: the median warning time among
+  the day crashes that *were* warned early. The success is shown, and its
+  label says how rare it is (14 % of day crashes).
+- A clip is re-rendered automatically when its video, scorer or τ changed
+  (`results/demo/<clip>.json`). Without the .mp4, a synthetic road scene is
+  drawn and labelled.
 
 ## Open points for the team
-- ale: does the NN output one score per window **end frame** as above? What
-  window length? (A longer window means more warm-up frames without scores.)
-- Should τ target a different FAR than 10 %? It's one flag; the curve in
-  `tta_vs_far.png` shows the trade-off.
+- Member 3: one score per window **end frame**? Which window length? Longer
+  windows mean more warm-up frames without a score.
+- Member 2: 56 test crash clips lose all their tracks in your filtering. Could
+  the minimum track length be relaxed, or could those clips be kept?
+- Is 10 % the false-alarm target we want? `tta_vs_far.png` shows the
+  trade-off.
