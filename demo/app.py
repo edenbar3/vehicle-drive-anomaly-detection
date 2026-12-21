@@ -19,6 +19,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:                 # streamlit runs this file as a script
     sys.path.insert(0, str(ROOT))
+# A running Streamlit server re-runs this script on every change but keeps the
+# project modules it imported earlier. Drop them so edits to anomaly/ and demo/
+# are always picked up (otherwise new names can look "missing").
+for _name in [m for m in sys.modules if m.split(".")[0] in ("anomaly", "demo")]:
+    del sys.modules[_name]
 
 import pandas as pd  # noqa: E402
 import streamlit as st  # noqa: E402
