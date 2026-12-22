@@ -168,3 +168,22 @@ def test_score_split_adds_risk_columns_consistent_with_alarm():
     assert {"vehicle_risk"} <= set(vs) and {"risk"} <= set(fr) and {"clip_risk"} <= set(cl)
     assert ((fr["risk"] > 0.5) == (fr["frame_score"] > params.tau)).all()
     assert fr["risk"].between(0, 1).all()
+
+
+def test_fit_params_without_train_uses_val_normals():
+    from anomaly.scoring import fit_params
+
+    rng = np.random.default_rng(0)
+    rows = []
+    for i in range(20):
+        lab = int(i >= 10)
+        for f in range(30):
+            rows.append(("c%d" % i, f, 1, rng.random() + (3 * lab if f > 20 else 0)))
+    s = pd.DataFrame(rows, columns=["clip_id", "frame_id", "track_id", "raw_score"])
+    meta = pd.DataFrame({"clip_id": ["c%d" % i for i in range(20)],
+                         "label": [int(i >= 10) for i in range(20)],
+                         "crash_start_frame": [-1] * 10 + [20] * 10, "num_frames": 30})
+    p = fit_params(None, s, meta, ScoringConfig(target_far=0.1), source="nn")
+    normals = s[s.clip_id.isin(meta.clip_id[meta.label == 0])]
+    assert p.normalizer.mean == pytest.approx(np.log1p(normals.raw_score).mean())
+    assert "val" in p.fitted_on["normalizer"] and p.tau > 0

@@ -7,7 +7,9 @@ results/ is git-ignored):
     data/detections/{split}_detections.parquet         raw YOLO + ByteTrack boxes
     data/features/features_{split}.parquet             member 2: Kalman box, velocity, TTC
     data/videos/<rel_path>                             a few .mp4 clips for the demo
-    data/scores/scores_{split}.parquet                 member 3 (NN) output, when ready
+    data/scores/scores_{split}.parquet                 member 3 (NN) output (val + test required,
+                                                       train optional; see anomaly/nn_import.py)
+    data/nn_member3/{split}_vehicle_scores_lstm_v1.csv member 3's raw CSVs (converted by nn_import)
     data/scores_baseline/<scorer>/scores_{split}.parquet   cached baseline scores
     data/fake/...                                      same layout, fake data (fallback only)
     results/                                           metrics, figures, demo videos
@@ -46,6 +48,12 @@ FEATURE_COLUMNS = {
     "class_name": "class_name",
 }
 KEYS = ("clip_id", "frame_id", "track_id")
+
+# Member 3's network output (CSV on their Drive, 22 Dec 2026): one row per
+# vehicle per frame, columns clip_id, track_id, frame_id, anomaly_score, n_preds.
+NN_MODEL = "lstm_v1"
+NN_COLUMNS = {"score": "anomaly_score", "n_preds": "n_preds"}
+NN_REQUIRED_SPLITS = ("val", "test")
 
 
 @dataclass(frozen=True)
@@ -92,8 +100,12 @@ class DataPaths:
         return self.results_dir / name
 
     # --- helpers ----------------------------------------------------------
+    def nn_csv(self, split: str) -> Path:
+        return self.data_dir / "nn_member3" / f"{split}_vehicle_scores_{NN_MODEL}.csv"
+
     def has_nn_scores(self) -> bool:
-        return all(self.nn_scores(s).exists() for s in SPLITS)
+        """NN scores usable: val (for tau) and test must exist; train is optional."""
+        return all(self.nn_scores(s).exists() for s in NN_REQUIRED_SPLITS)
 
     @classmethod
     def resolve(cls, data_dir: Path | None = None, results_dir: Path | None = None,

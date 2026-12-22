@@ -8,7 +8,8 @@ Pipeline (all steps causal, i.e. frame t only uses frames <= t, so it could
 run live in a car):
 
 1. Vehicle score: z = (log1p(raw) - mean_train) / std_train, clipped at 0.
-   mean/std come from TRAIN windows only. z = 2 means "2 standard deviations
+   mean/std come from TRAIN windows only (or VAL normal clips if a scorer
+   has no train scores, e.g. the NN). z = 2 means "2 standard deviations
    more abnormal than typical normal driving".
 2. Frame score: max (or top-k mean) of the vehicle scores in the frame. A frame
    with no scored vehicle keeps the previous frame's score ("hold": tracks are
@@ -278,21 +279,32 @@ def fit_risk_scale(train_frame_scores, tau: float, risk_at_median: float) -> flo
     return float((med - tau) / logit)
 
 
-def fit_params(train_scores: pd.DataFrame, val_scores: pd.DataFrame, val_meta: pd.DataFrame,
-               cfg: ScoringConfig | None = None, source: str = "unknown",
-               train_meta: pd.DataFrame | None = None) -> ScoringParams:
-    """Fit the normalizer on train, tau on the normal clips of val, the risk scale on train."""
+def fit_params(train_scores: pd.DataFrame | None, val_scores: pd.DataFrame,
+               val_meta: pd.DataFrame, cfg: ScoringConfig | None = None,
+               source: str = "unknown", train_meta: pd.DataFrame | None = None) -> ScoringParams:
+    """Fit the normalizer on train, tau on the normal clips of val, the risk scale on train.
+
+    ``train_scores=None`` (e.g. the NN was only run on val and test): the
+    normalizer and the risk scale are fitted on the NORMAL clips of val
+    instead, the same clips tau is chosen on. Test is never touched.
+    """
     cfg = cfg or ScoringConfig()
-    norm = fit_normalizer(train_scores, cfg.transform)
-    val_frames = frame_scores(vehicle_scores(val_scores, norm), val_meta, cfg)
     normals = val_meta.loc[val_meta["label"] == 0, "clip_id"]
+    if train_scores is None:
+        ref_scores = val_scores[val_scores["clip_id"].isin(set(normals))]
+        ref_meta = val_meta[val_meta["label"] == 0]
+        ref_name = "val (normal clips; no train scores)"
+    else:
+        ref_scores, ref_meta, ref_name = train_scores, train_meta, "train"
+    norm = fit_normalizer(ref_scores, cfg.transform)
+    val_frames = frame_scores(vehicle_scores(val_scores, norm), val_meta, cfg)
     tau = select_threshold(val_frames, normals, cfg.alarm_k, cfg.target_far)
-    train_vs = vehicle_scores(train_scores, norm)
-    if train_meta is None:
-        train_meta = pd.DataFrame({"clip_id": train_vs["clip_id"].unique()})
-    train_frames = frame_scores(train_vs, train_meta, cfg)
-    scale = fit_risk_scale(train_frames["frame_score"].to_numpy(), tau, cfg.risk_at_median)
+    ref_vs = vehicle_scores(ref_scores, norm)
+    if ref_meta is None:
+        ref_meta = pd.DataFrame({"clip_id": ref_vs["clip_id"].unique()})
+    ref_frames = frame_scores(ref_vs, ref_meta, cfg)
+    scale = fit_risk_scale(ref_frames["frame_score"].to_numpy(), tau, cfg.risk_at_median)
     return ScoringParams(config=cfg, normalizer=norm, tau=tau, risk_scale=scale, source=source,
-                         fitted_on={"normalizer": "train", "tau": "val (normal clips)",
-                                    "risk_scale": "train (median normal frame)",
+                         fitted_on={"normalizer": ref_name, "tau": "val (normal clips)",
+                                    "risk_scale": f"{ref_name}, median normal frame",
                                     "n_val_normal_clips": int(len(normals))})

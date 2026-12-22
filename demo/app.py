@@ -42,7 +42,8 @@ MODEL_DESC = {
               "predicted it would be",
     "features": "flags sudden acceleration, jerky motion, abrupt speed changes and a vehicle "
                 "ahead closing in fast",
-    "nn": "a neural network trained only on normal driving flags motion it cannot explain",
+    "nn": "is a neural network (LSTM) trained only on normal driving; it flags vehicles "
+          "whose motion it cannot predict",
 }
 WEATHER = {"Rainy": "rain", "Snowy": "snow"}
 
@@ -307,7 +308,10 @@ with tab_how:
     st.caption("Blue = used now. Dashed = available, not in use.")
 
     st.markdown(f"**Model in use: {model_name}.** It {MODEL_DESC.get(model, '')}.")
-    if model != "nn":
+    if model == "nn":
+        st.markdown("It needs 1 s of a vehicle's track (10 frames) before it can score it, so "
+                    "vehicles seen for less time have no score yet.")
+    else:
         st.markdown("The neural network is not ready yet. When its scores are added, the demo "
                     "switches to them automatically and this page will say so.")
     st.markdown(

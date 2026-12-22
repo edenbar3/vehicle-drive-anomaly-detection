@@ -9,6 +9,8 @@ Layout (section 4b of the project notes, all git-ignored):
     data/detections/{train,val,test}_detections.parquet
     data/features/features_*.parquet, clip_summary_*.parquet
     data/videos/{Normal,Crash-1500}/<id>.mp4     (4-6 TEST clips only)
+    data/nn_member3/*_vehicle_scores_lstm_v1.csv  member 3's NN scores (their Drive), converted
+                                                  to data/scores/scores_{val,test}.parquet
 
 Files that already exist are skipped. Files are fetched one by one by their
 Drive id (gdown's folder download stops at 50 files). checkpoints/, downloads/,
@@ -49,6 +51,14 @@ FILES = {
     "15u5TMRsML9bzgfIC823ZSnHH118Xydp7": "features/clip_summary_val.parquet",
     "1Veio8PhLjLzJAEAf9KUvrK-QCi39AOGo": "features/clip_summary_test.parquet",
 }
+# Member 3's (ale's) Drive folder "cv_projects": NN scores as CSV. Only the
+# scores are fetched; artifacts/lstm_v1_checkpoint.pt and lstm_v1_scalers.pkl are
+# NOT (not needed to score, and unpickling a file from the internet can run code).
+NN_FOLDER_URL = "https://drive.google.com/drive/folders/1dzhgwIi-d8M4DY5mO7HyCWOcRURwEBcK"
+NN_FILES = {
+    "1dpaWUQT6Io0kvBEiGp2AKM_vo2GLl8Ci": "nn_member3/val_vehicle_scores_lstm_v1.csv",
+    "1MUg63aOvH3w8q1jwwIDYrLk7JM1ZwzKF": "nn_member3/test_vehicle_scores_lstm_v1.csv",
+}
 ZIPS = {  # top folder inside rel_path -> Drive id of the zip in videos/
     "Crash-1500": "1fmcwGhr8JT9YfLUrlcvuCZ3ychi2eyFP",
     "Normal": "11ErpWQmmV5au2JOQVxwYl3ebtuugdlan",
@@ -79,7 +89,8 @@ def download_file(file_id: str, dest: Path) -> bool:
         raise Blocked(f"{dest.name}: gdown returned nothing")
     with open(tmp, "rb") as f:
         head = f.read(4)
-    if dest.suffix == ".parquet" and head != b"PAR1":
+    if (dest.suffix == ".parquet" and head != b"PAR1") or \
+            (dest.suffix == ".csv" and head.lstrip().startswith(b"<")):
         tmp.unlink(missing_ok=True)
         raise Blocked(f"{dest.name}: got an HTML page instead of the file (quota or permission)")
     tmp.replace(dest)
@@ -101,7 +112,11 @@ class HttpRangeFile(io.RawIOBase):
         r.close()
         cr = r.headers.get("Content-Range", "")
         if r.status_code != 206 or "/" not in cr:
-            raise Blocked(f"range requests refused (HTTP {r.status_code}) for {url}")
+            head = self.s.get(url, timeout=60).text[:2000] if r.status_code == 200 else ""
+            why = ("Google Drive download quota exceeded for this file; it usually resets "
+                   "within 24 h, so try again later" if "Quota exceeded" in head
+                   else f"range requests refused (HTTP {r.status_code})")
+            raise Blocked(f"{why}: {url}")
         self.size = int(cr.rsplit("/", 1)[1])
         self.pos = 0
         self.cache: dict[int, bytes] = {}
@@ -159,7 +174,8 @@ def extract_clips(rel_paths: list[str], videos_dir: Path) -> list[Path]:
     """Copy data/videos/<rel_path> out of the remote zips; skip existing ones."""
     todo: dict[str, list[str]] = {}
     for rel in rel_paths:
-        if not (videos_dir / rel).exists():
+        f = videos_dir / rel
+        if not (f.exists() and f.stat().st_size > 0):
             todo.setdefault(rel.split("/")[0], []).append(rel)
     done = []
     for top, rels in todo.items():
@@ -176,8 +192,14 @@ def extract_clips(rel_paths: list[str], videos_dir: Path) -> list[Path]:
                 continue
             dest = videos_dir / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(by_name[name]) as src, open(dest, "wb") as dst:
-                shutil.copyfileobj(src, dst)
+            tmp = dest.with_suffix(".mp4.part")   # never leave a half-written .mp4 behind
+            try:
+                with zf.open(by_name[name]) as src, open(tmp, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+            tmp.replace(dest)
             done.append(dest)
             print(f"  {rel} ({dest.stat().st_size / 1e6:.1f} MB)")
         print(f"  read {remote.n_bytes / 1e6:.1f} MB of {top}.zip ({remote.size / 1e9:.2f} GB)")
@@ -209,6 +231,10 @@ def manual_instructions(missing: list[str], clips: list[str]) -> str:
         if rel in missing:
             src = rel.split("/")[-1] if not rel.startswith("features/") else f"features/{rel.split('/')[-1]}"
             lines.append(f"  {src:<40} -> data/{rel}")
+    nn = [rel for rel in NN_FILES.values() if rel in missing]
+    if nn:
+        lines.append(f"From member 3's folder {NN_FOLDER_URL} (features/):")
+        lines += [f"  {Path(rel).name:<40} -> data/{rel}" for rel in nn]
     if clips:
         lines.append("Demo videos (from videos/Crash-1500.zip and videos/Normal.zip, "
                      "extract only these):")
@@ -223,10 +249,11 @@ def main() -> int:
     ap.add_argument("--clips", nargs="*", help="rel_paths to fetch, e.g. Normal/000123.mp4")
     a = ap.parse_args()
 
-    missing = [rel for rel in FILES.values() if not (a.data_dir / rel).exists()]
-    print(f"Parquet files: {len(FILES) - len(missing)} present, {len(missing)} to download")
+    files = {**FILES, **NN_FILES}
+    missing = [rel for rel in files.values() if not (a.data_dir / rel).exists()]
+    print(f"Data files: {len(files) - len(missing)} present, {len(missing)} to download")
     try:
-        for fid, rel in FILES.items():
+        for fid, rel in files.items():
             if rel in missing:
                 download_file(fid, a.data_dir / rel)
                 missing.remove(rel)
@@ -234,6 +261,10 @@ def main() -> int:
         print(f"\nERROR: {e}")
         print(manual_instructions(missing, []))
         return 1
+    sys.path.insert(0, str(ROOT))
+    from anomaly.config import DataPaths
+    from anomaly.nn_import import import_all
+    import_all(DataPaths(a.data_dir))       # member 3's CSVs -> data/scores/scores_*.parquet
 
     if a.no_videos:
         return 0
@@ -243,7 +274,9 @@ def main() -> int:
         extract_clips(clips, a.data_dir / "videos")
     except (Blocked, zipfile.BadZipFile, requests.RequestException) as e:
         print(f"\nERROR while extracting videos: {e}")
-        print(manual_instructions([], [c for c in clips if not (a.data_dir / "videos" / c).exists()]))
+        vd = a.data_dir / "videos"
+        print(manual_instructions([], [c for c in clips
+                                       if not ((vd / c).exists() and (vd / c).stat().st_size > 0)]))
         return 1
     print("Done.")
     return 0

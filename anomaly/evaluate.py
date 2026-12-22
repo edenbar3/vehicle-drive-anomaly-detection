@@ -7,15 +7,16 @@ Scorers (where ``raw_score`` comes from):
     features  acceleration / jerk / TTC on member 2's features (anomaly/feature_baseline.py)
     nn        data/scores/scores_{split}.parquet from member 3's network
 
-``--scorer auto`` (default): if the NN files exist for train, val and test, the
-NN is used. Otherwise both baselines are run and the one that warns early for
+``--scorer auto`` (default): if the NN files exist for val and test (train is
+optional), the NN is used. Otherwise both baselines are run and the one that warns early for
 the most VAL crashes (at the val-chosen threshold; tie-break: val frame
 ROC-AUC) is used. Choosing on val, never on test, keeps the test numbers
 honest. Every available scorer is still evaluated on the split and compared
 in results/scorer_comparison.{csv,md}.
 
-For each scorer: the normaliser and the risk scale are fitted on TRAIN, tau on
-VAL normal clips, then frozen for the evaluated split.
+For each scorer: the normaliser and the risk scale are fitted on TRAIN (for the
+NN without train scores: on VAL normal clips), tau on VAL normal clips, then
+frozen for the evaluated split.
 """
 from __future__ import annotations
 
@@ -35,7 +36,7 @@ SCORER_INFO = {
     "kalman": "Baseline 1: Kalman-filter prediction residual on raw YOLO boxes",
     "features": "Baseline 2: acceleration, jerk, velocity change and lead-vehicle TTC "
                 "(member 2's Kalman features)",
-    "nn": "Neural network trained on normal driving (member 3)",
+    "nn": "Neural network (LSTM) trained on normal driving (member 3)",
 }
 SELECTION_METRIC = "pct_detected_before_crash"
 TIEBREAK_METRIC = "frame_roc_auc"
@@ -54,7 +55,15 @@ def load_metadata(paths: DataPaths) -> pd.DataFrame:
     return meta
 
 
+def sync_nn_scores(paths: DataPaths) -> None:
+    """Convert member 3's CSVs to scores_*.parquet if they are new (cheap if up to date)."""
+    if any(paths.nn_csv(s).exists() for s in SPLITS):
+        from anomaly.nn_import import import_all
+        import_all(paths)
+
+
 def available_scorers(paths: DataPaths) -> list[str]:
+    sync_nn_scores(paths)
     out = []
     if all(paths.detections(s).exists() for s in SPLITS):
         out.append("kalman")
@@ -68,6 +77,9 @@ def available_scorers(paths: DataPaths) -> list[str]:
 def load_scores(paths: DataPaths, scorer: str, split: str) -> pd.DataFrame:
     if scorer == "nn":
         path = paths.nn_scores(split)
+        if not path.exists():
+            from anomaly.nn_import import import_all
+            import_all(paths)
         if not path.exists():
             raise SystemExit(f"{path} not found (expected NN output, see anomaly/README.md)")
         return pd.read_parquet(path)
@@ -85,7 +97,9 @@ def load_scores(paths: DataPaths, scorer: str, split: str) -> pd.DataFrame:
 # --------------------------------------------------------------------------- #
 def fit_scorer(paths: DataPaths, meta: pd.DataFrame, scorer: str,
                cfg: ScoringConfig) -> ScoringParams:
-    params = fit_params(load_scores(paths, scorer, "train"), load_scores(paths, scorer, "val"),
+    has_train = scorer != "nn" or paths.nn_scores("train").exists()
+    train = load_scores(paths, scorer, "train") if has_train else None
+    params = fit_params(train, load_scores(paths, scorer, "val"),
                         meta[meta["split"] == "val"], cfg, source=scorer,
                         train_meta=meta[meta["split"] == "train"])
     params.to_json(paths.params(scorer))
@@ -224,6 +238,7 @@ def get_params(paths: DataPaths | None = None, refit: bool = False) -> ScoringPa
     """
     paths = paths or DataPaths.resolve()
     path = paths.params()
+    sync_nn_scores(paths)
     stale = path.exists() and paths.has_nn_scores() and \
         ScoringParams.from_json(path).source != "nn"
     if refit or stale or not path.exists():

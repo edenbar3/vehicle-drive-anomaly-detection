@@ -222,3 +222,44 @@ def test_nn_scores_switch_everything_automatically(fake_paths, tmp_path):
         for f in nn_dir.glob("*"):
             f.unlink()
         nn_dir.rmdir()
+
+
+def test_member3_csv_val_test_only_is_used(fake_paths, tmp_path):
+    """Member 3 delivered CSVs for val and test only: they are converted and used,
+    with the normaliser fitted on VAL normal clips (train is never required)."""
+    import shutil
+
+    from anomaly.evaluate import get_params
+
+    data = tmp_path / "data"
+    shutil.copytree(fake_paths.data_dir, data)
+    paths = DataPaths(data, tmp_path / "results", fake=True)
+    rng = np.random.default_rng(1)
+    for split in ["val", "test"]:
+        det = pd.read_parquet(paths.detections(split))
+        det = det[det.track_id >= 0][["clip_id", "track_id", "frame_id"]]
+        det["anomaly_score"] = rng.random(len(det))
+        det["n_preds"] = 5
+        paths.nn_csv(split).parent.mkdir(parents=True, exist_ok=True)
+        det.to_csv(paths.nn_csv(split), index=False)
+    assert not paths.has_nn_scores()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        params = get_params(paths)                            # converts the CSVs itself
+    assert paths.has_nn_scores() and not paths.nn_scores("train").exists()
+    assert params.source == "nn"
+    assert params.fitted_on["normalizer"].startswith("val")
+    s = pd.read_parquet(paths.nn_scores("test"))
+    assert list(s.columns) == ["clip_id", "frame_id", "track_id", "raw_score", "n_preds"]
+
+
+def test_nn_convert_checks_and_cleans():
+    from anomaly.nn_import import convert
+
+    raw = pd.DataFrame({"clip_id": ["a", "a", "a", "a"], "track_id": [1, 1, -1, 2],
+                        "frame_id": [10, 10, 10, 11], "anomaly_score": [0.2, 0.3, 0.5, np.nan],
+                        "n_preds": [1, 1, 1, 2]})
+    out = convert(raw)
+    assert len(out) == 1 and out.raw_score.iloc[0] == 0.2      # dup, -1 and NaN dropped
+    with pytest.raises(ValueError):
+        convert(raw.drop(columns="anomaly_score"))
