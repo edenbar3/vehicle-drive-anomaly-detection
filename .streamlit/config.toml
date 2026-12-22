@@ -1,0 +1,11 @@
+# Presentation settings for `streamlit run demo/app.py`
+[client]
+toolbarMode = "minimal"      # hides the Deploy button and the developer menu
+showErrorDetails = "type"   # error message only, no stack traces on screen during the demo
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#257de0"
