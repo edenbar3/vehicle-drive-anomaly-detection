@@ -28,15 +28,13 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 import streamlit as st  # noqa: E402
 
-from anomaly.config import DataPaths  # noqa: E402
-from anomaly.evaluate import get_params  # noqa: E402
+from anomaly.config import DataPaths, is_nn  # noqa: E402
+from anomaly.evaluate import get_params, scorer_name  # noqa: E402
 from demo.render_clip import choose_demo_clips, needs_render, render  # noqa: E402
 
 st.set_page_config(page_title="Crash anticipation from dashcam video", page_icon="🚗",
                    layout="wide")
 
-MODEL_NAME = {"kalman": "Motion-prediction baseline", "features": "Motion-features baseline",
-              "nn": "Neural network"}
 MODEL_DESC = {
     "kalman": "flags vehicles whose box moves differently from where a Kalman filter "
               "predicted it would be",
@@ -99,7 +97,7 @@ picks = json.loads(clips_json.read_text())
 meta = pd.read_parquet(paths.metadata)
 clips = pd.read_parquet(paths.results_dir / f"clip_scores_{metrics['split']}.parquet")
 model = metrics["scorer"]
-model_name = MODEL_NAME.get(model, model)
+model_name = scorer_name(model)
 
 # --------------------------------------------------------------------------- #
 # Sidebar
@@ -237,15 +235,16 @@ with tab_results:
             sp = metrics["split"]
             st.markdown("**Model comparison**")
             st.dataframe(pd.DataFrame({
-                "Model": comp["scorer"].map(lambda s: MODEL_NAME.get(s, s)),
+                "Model": comp["scorer"].map(scorer_name),
                 "In use": comp["used"].map({True: "✓", False: ""}),
                 "Warned early": comp[f"{sp}_pct_warned_early"].map(lambda x: fmt(x, "pct100")),
                 "Median warning": comp[f"{sp}_tta_median_s"].map(lambda x: fmt(x, "s")),
                 "False alarms": comp[f"{sp}_false_alarm_rate"].map(lambda x: fmt(x, "pct")),
                 "Clip AUC": comp[f"{sp}_clip_roc_auc"].map(fmt),
             }), hide_index=True, width="stretch")
-            st.caption("The model in use was chosen on the validation set by the share of "
-                       "crashes warned early, never on the test set.")
+            st.caption("The neural network is used when its scores exist. Between network "
+                       "versions (or between baselines), the one that warned the most "
+                       "validation crashes early is used: chosen on validation, never on test.")
 
     st.markdown("**By driving conditions** (crashes in each group against all normal clips)")
     names = {"timing": {"Day": "Day", "Night": "Night"},
@@ -296,19 +295,20 @@ with tab_how:
         node("video", "Dashcam videos\\n4,500 clips"),
         node("m1", "1. Detect and track\\nvehicles (YOLO + ByteTrack)"),
         node("m2", "2. Smooth the motion\\nspeed, acceleration,\\ntime to collision"),
-        node("m3", "3. Neural network\\nlearns normal driving", model == "nn"),
+        node("m3", "3. Neural network\\nlearns normal driving", is_nn(model)),
         node("bk", "Baseline: motion\\nprediction error", model == "kalman"),
         node("bf", "Baseline: motion\\nfeatures", model == "features"),
         node("m4", "4. Risk score, alarm\\nand this demo"),
         "video -> m1; m1 -> m2; m2 -> m3; m1 -> bk; m2 -> bf;",
-        edge("m3", "m4", model == "nn"), edge("bk", "m4", model == "kalman"),
+        edge("m3", "m4", is_nn(model)), edge("bk", "m4", model == "kalman"),
         edge("bf", "m4", model == "features"),
         "}"])
     st.graphviz_chart(dot, width="stretch")
     st.caption("Blue = used now. Dashed = available, not in use.")
 
-    st.markdown(f"**Model in use: {model_name}.** It {MODEL_DESC.get(model, '')}.")
-    if model == "nn":
+    desc = MODEL_DESC.get("nn" if is_nn(model) else model, "")
+    st.markdown(f"**Model in use: {model_name}.** It {desc}.")
+    if is_nn(model):
         st.markdown("It needs 1 s of a vehicle's track (10 frames) before it can score it, so "
                     "vehicles seen for less time have no score yet.")
     else:

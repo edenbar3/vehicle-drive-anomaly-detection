@@ -240,16 +240,17 @@ def test_member3_csv_val_test_only_is_used(fake_paths, tmp_path):
         det = det[det.track_id >= 0][["clip_id", "track_id", "frame_id"]]
         det["anomaly_score"] = rng.random(len(det))
         det["n_preds"] = 5
-        paths.nn_csv(split).parent.mkdir(parents=True, exist_ok=True)
-        det.to_csv(paths.nn_csv(split), index=False)
-    assert not paths.has_nn_scores()
+        paths.nn_csv(split, "lstm_v1").parent.mkdir(parents=True, exist_ok=True)
+        det.to_csv(paths.nn_csv(split, "lstm_v1"), index=False)
+    assert not paths.has_nn_scores() and paths.nn_csv_configs() == ["lstm_v1"]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         params = get_params(paths)                            # converts the CSVs itself
-    assert paths.has_nn_scores() and not paths.nn_scores("train").exists()
-    assert params.source == "nn"
+    assert paths.nn_scorers() == ["nn_lstm_v1"]
+    assert not paths.nn_scores("train", "lstm_v1").exists()
+    assert params.source == "nn_lstm_v1"
     assert params.fitted_on["normalizer"].startswith("val")
-    s = pd.read_parquet(paths.nn_scores("test"))
+    s = pd.read_parquet(paths.nn_scores("test", "lstm_v1"))
     assert list(s.columns) == ["clip_id", "frame_id", "track_id", "raw_score", "n_preds"]
 
 
@@ -263,3 +264,42 @@ def test_nn_convert_checks_and_cleans():
     assert len(out) == 1 and out.raw_score.iloc[0] == 0.2      # dup, -1 and NaN dropped
     with pytest.raises(ValueError):
         convert(raw.drop(columns="anomaly_score"))
+
+
+def test_several_nn_configs_best_on_val_is_used(fake_paths, tmp_path):
+    """Two NN configurations: the one that warns more VAL crashes early is used,
+    and adding a configuration later triggers a re-evaluation by itself."""
+    import shutil
+
+    from anomaly.evaluate import get_params
+
+    data = tmp_path / "data"
+    shutil.copytree(fake_paths.data_dir, data)
+    paths = DataPaths(data, tmp_path / "results", fake=True)
+    meta = pd.read_parquet(paths.metadata).set_index("clip_id")
+
+    def write(cfg, informative, splits=("train", "val", "test")):
+        rng = np.random.default_rng(len(cfg))
+        for split in splits:
+            det = pd.read_parquet(paths.detections(split))
+            det = det[det.track_id >= 0][["clip_id", "track_id", "frame_id"]].copy()
+            score = rng.random(len(det))
+            if informative:      # high just before and after the crash start
+                cs = det["clip_id"].map(meta["crash_start_frame"]).to_numpy()
+                score += 5.0 * ((cs >= 0) & (det["frame_id"].to_numpy() >= cs - 8))
+            det["anomaly_score"] = score
+            det["n_preds"] = 1
+            paths.nn_csv_dir.mkdir(parents=True, exist_ok=True)
+            det.to_csv(paths.nn_csv(split, cfg), index=False)
+
+    write("k10_m5", informative=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert get_params(paths).source == "nn_k10_m5"
+        write("k6_m4", informative=True, splits=("val", "test"))   # train optional
+        params = get_params(paths)                                 # notices the new config
+    assert params.source == "nn_k6_m4"
+    rep = json.loads((paths.results_dir / "metrics.json").read_text())
+    assert "best of 2 NN configurations" in rep["scorer_selection"]
+    comp = pd.read_csv(paths.results_dir / "scorer_comparison.csv")
+    assert {"nn_k10_m5", "nn_k6_m4"} <= set(comp.scorer)

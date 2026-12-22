@@ -90,6 +90,18 @@ fetches the two CSVs and converts them. It does **not** download
 need them, and unpickling a downloaded file can execute code. Evaluation
 also converts any newer CSV automatically.
 
+**Several NN configurations.** Member 3 is trying several window settings
+(k past frames → m forecast frames, e.g. `k6_m4`). Each configuration goes
+in `data/nn_member3/` as `{split}_vehicle_scores_<config>.csv` (same
+columns; train, val, test; train optional). It becomes its own scorer,
+`nn_<config>`, with its own threshold, metrics and row in
+`results/scorer_comparison.md`. **The configuration used for the demo and
+the report is the one that warns the most VAL crashes early** at its val
+threshold (tie-break: val frame ROC-AUC). It is never chosen on test.
+Adding a configuration needs no code change: drop the CSVs in, and the
+next `python -m anomaly.evaluate` (or dashboard start) converts them,
+re-evaluates everything and switches.
+
 **Automatic switch:** as soon as the val and test files exist, the NN is used
 everywhere with no flag needed. `python -m anomaly.evaluate`, the demo
 renderer and the dashboard all detect the files, re-fit τ and the risk scale
@@ -123,8 +135,9 @@ data/videos_metadata.parquet
 data/detections/{train,val,test}_detections.parquet
 data/features/features_{split}.parquet, clip_summary_{split}.parquet (unused here)
 data/videos/{Normal,Crash-1500}/<id>.mp4     # only the 5 demo clips
-data/nn_member3/{val,test}_vehicle_scores_lstm_v1.csv   # member 3's CSVs, as delivered
-data/scores/scores_{val,test}.parquet        # NN scores in the interface format (nn_import)
+data/nn_member3/{split}_vehicle_scores_<config>.csv   # member 3's CSVs, one set per configuration
+data/scores/<config>/scores_{split}.parquet  # the same, converted by nn_import (scorer nn_<config>)
+data/scores/scores_{split}.parquet           # optional: NN output written directly (scorer nn)
 data/scores_baseline/{kalman,features}/      # cached baseline scores
 data/fake/...                                # fake data, same layout (fallback only)
 ```
@@ -142,10 +155,10 @@ python -m demo.render_clip --pick           # choose the 5 typical demo clips (t
 python scripts/download_data.py             # fetch the videos of the picked clips
 python -m demo.render_clip --pick           # render them on the real video
 streamlit run demo/app.py                   # dashboard: Live demo / Results / How it works
-python -m pytest                            # 33 tests
+python -m pytest                            # 34 tests
 ```
 
-`anomaly.evaluate` options: `--scorer {auto,kalman,features,nn}`,
+`anomaly.evaluate` options: `--scorer {auto,kalman,features,nn,nn_<config>}`,
 `--frame_agg {max,topk}`, `--smoothing {ma,ema,none}`, `--alarm_k 3`,
 `--target_far 0.1`.
 
@@ -172,7 +185,7 @@ Outputs (in `results/`, git-ignored):
 | `scoring.py` | raw → vehicle → frame → clip scores, hold + causal smoothing, alarm rule, τ selection, 0–1 risk |
 | `metrics.py` | frame/clip ROC-AUC and AP, false alarm rate, alarms/min, time-to-accident, breakdowns, τ sweep |
 | `plots.py` | report figures |
-| `nn_import.py` | member 3's CSVs → `data/scores/scores_{split}.parquet` (interface format) |
+| `nn_import.py` | member 3's CSVs (one set per configuration) → `data/scores/<config>/scores_{split}.parquet` |
 | `evaluate.py` | runs all scorers, picks the default (NN if present, else best baseline on val), writes everything |
 | `../demo/render_clip.py` | Kalman boxes coloured by risk + live risk graph + alarm banner → mp4 |
 | `../demo/app.py` | Streamlit dashboard (presentation settings in `../.streamlit/config.toml`: no Deploy button or developer menu; developer options in a collapsed sidebar section) |
@@ -216,13 +229,14 @@ Outputs (in `results/`, git-ignored):
   ranking nor which frames cross τ; it only sets the units. With train
   scores, the code would use them as for the baselines, and nothing else
   changes. `scoring_params.json → fitted_on` records which split was used.
-- Causality was checked from `n_preds` (how many window predictions were
-  averaged for a row). In 94.5 % of test rows it follows `min(position in
-  track + 1, 5)`: 1 at the first scored frame, rising to 5 and staying
-  there to the end of the track. That fits a score at frame t that averages
-  predictions from windows ending at or before t, not after. The pattern
-  breaks around gaps inside tracks, where `n_preds` restarts. To confirm
-  with member 3 (open points).
+- **Causal (confirmed by member 3).** `lstm_v1` reads 10 frames (0–9) and
+  forecasts the next 5 (10–14), then slides forward by 1 frame. The score
+  of a vehicle at frame t is the average forecast error of every window
+  that forecast frame t. Each of those windows only saw frames before t,
+  so the score at t uses frames ≤ t. This also explains `n_preds`: 1 at
+  frame 10, rising to 5 (the most windows that can forecast one frame).
+  94.5 % of test rows match it; the rest are around gaps inside tracks,
+  where `n_preds` restarts.
 - Same scoring pipeline as the baselines: hold, 3-frame average, k = 3,
   10 % val false alarm target. Nothing was tuned for the NN.
 
@@ -271,13 +285,10 @@ Outputs (in `results/`, git-ignored):
   drawn and labelled.
 
 ## Open points for the team
-- Member 3: (1) please confirm that the score at frame t only uses frames
-  ≤ t, i.e. that `n_preds` averages windows *ending* at or before t. (2) What
-  happens at gaps inside a track (`n_preds` restarts there)? (3) Can you
-  export `train_vehicle_scores_lstm_v1.csv`? It would let the normaliser be
-  fitted on train like the baselines. (4) Tracks shorter than 11 rows get no
-  score (10-frame window); 168 test clips have no score at all. Would a
-  shorter window, or padding, help?
+- Member 3 is sending more configurations (e.g. k = 6, m = 4) with train
+  scores. A shorter input window also scores short tracks sooner (with
+  `lstm_v1`, tracks under 11 rows get no score, and 168 test clips have no
+  score at all).
 - Member 2: 56 test crash clips lose all their tracks in your filtering. Could
   the minimum track length be relaxed, or could those clips be kept?
 - Is 10 % the false-alarm target we want? `tta_vs_far.png` shows the

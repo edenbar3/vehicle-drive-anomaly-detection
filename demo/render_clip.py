@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 
 from anomaly.config import DT, FEATURE_COLUMNS, DataPaths
-from anomaly.evaluate import SCORER_INFO, get_params, load_metadata, load_scores
+from anomaly.evaluate import get_params, load_metadata, load_scores, scorer_info, scorer_name
 from anomaly.scoring import ScoringParams, score_split
 
 OUT_W = 1280
@@ -378,8 +378,7 @@ def render(clip_id: str, paths: DataPaths | None = None, force_synthetic: bool =
     poster_frame = first_alarm if first_alarm >= 0 else min(len(fr) - 1, int(row["crash_start_frame"])
                                                             if row["crash_start_frame"] >= 0
                                                             else len(fr) // 2)
-    scorer_name = {"kalman": "motion-prediction baseline", "features": "motion-features baseline",
-                   "nn": "neural network"}.get(params.source, params.source)
+    model_label = scorer_name(params.source).lower()
     f = 0
     while True:
         if cap is not None:
@@ -397,7 +396,7 @@ def render(clip_id: str, paths: DataPaths | None = None, force_synthetic: bool =
         if f < len(fr) and fr["alarm"].iat[f]:
             draw_alarm(img, f)
         canvas = np.vstack([img, draw_graph(fr, min(f, len(fr) - 1), row, first_alarm, k,
-                                            scorer_name)])
+                                            model_label)])
         writer.write(canvas)
         if f == poster_frame:
             cv2.imwrite(str(out_dir / f"{clip_id}.png"), canvas)
@@ -479,7 +478,7 @@ def main():
 
     paths = DataPaths.resolve(a.data_dir, a.results_dir)
     params = get_params(paths, refit=a.refit)
-    print(f"Scorer: {params.source} - {SCORER_INFO.get(params.source, '')}")
+    print(f"Scorer: {params.source} - {scorer_info(params.source)}")
     ids = a.clip_id
     if a.pick:
         picks = choose_demo_clips(paths)

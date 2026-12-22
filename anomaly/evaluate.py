@@ -5,12 +5,15 @@
 Scorers (where ``raw_score`` comes from):
     kalman    Kalman residual on the raw detections        (anomaly/baseline.py)
     features  acceleration / jerk / TTC on member 2's features (anomaly/feature_baseline.py)
-    nn        data/scores/scores_{split}.parquet from member 3's network
+    nn_<cfg>  member 3's network, one scorer per configuration
+              (data/nn_member3/{split}_vehicle_scores_<cfg>.csv, see anomaly/nn_import.py)
+    nn        data/scores/scores_{split}.parquet, NN scores written directly in the interface format
 
-``--scorer auto`` (default): if the NN files exist for val and test (train is
-optional), the NN is used. Otherwise both baselines are run and the one that warns early for
-the most VAL crashes (at the val-chosen threshold; tie-break: val frame
-ROC-AUC) is used. Choosing on val, never on test, keeps the test numbers
+``--scorer auto`` (default): if any NN has scores for val and test (train is
+optional), the NN is used; with several NN configurations, the best one on
+VAL. Otherwise the best baseline on VAL is used. "Best on VAL" = warns early
+for the most VAL crashes at the val-chosen threshold (tie-break: val frame
+ROC-AUC). Choosing on val, never on test, keeps the test numbers
 honest. Every available scorer is still evaluated on the split and compared
 in results/scorer_comparison.{csv,md}.
 
@@ -29,7 +32,7 @@ import pandas as pd
 
 from anomaly import metrics as M
 from anomaly import plots
-from anomaly.config import SPLITS, DataPaths
+from anomaly.config import SPLITS, DataPaths, is_nn, nn_config
 from anomaly.scoring import ScoringConfig, ScoringParams, fit_params, score_split
 
 SCORER_INFO = {
@@ -38,6 +41,24 @@ SCORER_INFO = {
                 "(member 2's Kalman features)",
     "nn": "Neural network (LSTM) trained on normal driving (member 3)",
 }
+SCORER_NAME = {"kalman": "Motion-prediction baseline", "features": "Motion-features baseline",
+               "nn": "Neural network"}
+
+
+def scorer_info(scorer: str) -> str:
+    """One-line description of a scorer, for reports."""
+    cfg = nn_config(scorer)
+    if cfg is not None:
+        return f"{SCORER_INFO['nn']}, configuration {cfg}"
+    return SCORER_INFO.get(scorer, scorer)
+
+
+def scorer_name(scorer: str) -> str:
+    """Short display name, e.g. 'Neural network (k6_m4)'."""
+    cfg = nn_config(scorer)
+    if cfg is not None:
+        return f"{SCORER_NAME['nn']} ({cfg})"
+    return SCORER_NAME.get(scorer, scorer)
 SELECTION_METRIC = "pct_detected_before_crash"
 TIEBREAK_METRIC = "frame_roc_auc"
 
@@ -57,7 +78,7 @@ def load_metadata(paths: DataPaths) -> pd.DataFrame:
 
 def sync_nn_scores(paths: DataPaths) -> None:
     """Convert member 3's CSVs to scores_*.parquet if they are new (cheap if up to date)."""
-    if any(paths.nn_csv(s).exists() for s in SPLITS):
+    if paths.nn_csv_configs():
         from anomaly.nn_import import import_all
         import_all(paths)
 
@@ -69,14 +90,13 @@ def available_scorers(paths: DataPaths) -> list[str]:
         out.append("kalman")
     if all(paths.features(s).exists() for s in SPLITS):
         out.append("features")
-    if paths.has_nn_scores():
-        out.append("nn")
+    out += paths.nn_scorers()
     return out
 
 
 def load_scores(paths: DataPaths, scorer: str, split: str) -> pd.DataFrame:
-    if scorer == "nn":
-        path = paths.nn_scores(split)
+    if is_nn(scorer):
+        path = paths.nn_scores(split, nn_config(scorer))
         if not path.exists():
             from anomaly.nn_import import import_all
             import_all(paths)
@@ -97,7 +117,7 @@ def load_scores(paths: DataPaths, scorer: str, split: str) -> pd.DataFrame:
 # --------------------------------------------------------------------------- #
 def fit_scorer(paths: DataPaths, meta: pd.DataFrame, scorer: str,
                cfg: ScoringConfig) -> ScoringParams:
-    has_train = scorer != "nn" or paths.nn_scores("train").exists()
+    has_train = not is_nn(scorer) or paths.nn_scores("train", nn_config(scorer)).exists()
     train = load_scores(paths, scorer, "train") if has_train else None
     params = fit_params(train, load_scores(paths, scorer, "val"),
                         meta[meta["split"] == "val"], cfg, source=scorer,
@@ -144,12 +164,17 @@ def run(split: str = "test", paths: DataPaths | None = None, scorer: str = "auto
 
     if scorer != "auto":
         used, rule = scorer, "chosen with --scorer"
-    elif "nn" in results:
-        used, rule = "nn", "NN scores found in data/scores/"
     else:
-        used = max([s for s in results if s != "nn"], key=lambda s: selection_key(results[s][1]))
-        rule = (f"best baseline on VAL by '{SELECTION_METRIC}' "
-                f"(tie-break '{TIEBREAK_METRIC}')")
+        nns = [s for s in results if is_nn(s)]
+        pool = nns or list(results)
+        used = max(pool, key=lambda s: selection_key(results[s][1]))
+        crit = f"on VAL by '{SELECTION_METRIC}' (tie-break '{TIEBREAK_METRIC}')"
+        if len(nns) == 1:
+            rule = "NN scores found (the NN replaces the baselines)"
+        elif nns:
+            rule = f"best of {len(nns)} NN configurations {crit}"
+        else:
+            rule = f"best baseline {crit}"
 
     for name, (params, val_m, m, _, _) in results.items():
         rows.append({
@@ -170,7 +195,9 @@ def run(split: str = "test", paths: DataPaths | None = None, scorer: str = "auto
     report = {
         "split": split,
         "scorer": used,
-        "scorer_description": SCORER_INFO[used],
+        "scorer_description": scorer_info(used),
+        "scorer_name": scorer_name(used),
+        "scorers_evaluated": list(results),
         "scorer_selection": rule,
         "score_source": used,                       # kept for backwards compatibility
         "fake_data": paths.fake or (paths.data_dir / "FAKE_DATA.txt").exists(),
@@ -226,21 +253,25 @@ def comparison_markdown(df: pd.DataFrame, split: str) -> str:
             f"{f(r[f'{split}_false_alarm_rate'], pct=True)} | {f(r[f'{split}_alarms_per_min'])} | "
             f"{'n/a' if tp is None or pd.isna(tp) else f'{tp:.1f}%'} | "
             f"{f(r[f'{split}_tta_mean_s'], unit=' s')} | {f(r[f'{split}_tta_median_s'], unit=' s')} |")
-    lines += ["", "\"used\" = the scorer the demo uses (NN if present, else the best baseline on VAL)."]
+    lines += ["", "\"used\" = the scorer the demo uses: the NN if present (the best NN configuration "
+              "on VAL if there are several), else the best baseline on VAL."]
     return "\n".join(lines) + "\n"
 
 
 def get_params(paths: DataPaths | None = None, refit: bool = False) -> ScoringParams:
     """Frozen params of the scorer in use, re-evaluating when needed.
 
-    Re-runs the evaluation if there are no params yet, if ``refit``, or if NN
-    scores have appeared since the last run (so the demo switches by itself).
+    Re-runs the evaluation if there are no params yet, if ``refit``, or if the
+    set of available scorers changed since the last run (e.g. a new NN
+    configuration was added), so the demo switches by itself.
     """
     paths = paths or DataPaths.resolve()
     path = paths.params()
-    sync_nn_scores(paths)
-    stale = path.exists() and paths.has_nn_scores() and \
-        ScoringParams.from_json(path).source != "nn"
+    stale = False
+    report = paths.results_dir / "metrics.json"
+    if path.exists():
+        evaluated = json.loads(report.read_text()).get("scorers_evaluated") if report.exists() else None
+        stale = evaluated is None or set(evaluated) != set(available_scorers(paths))
     if refit or stale or not path.exists():
         run("test", paths, "auto", make_figures=True)
     return ScoringParams.from_json(path)
@@ -277,7 +308,8 @@ def print_summary(r: dict) -> None:
 def main():
     ap = argparse.ArgumentParser(description="Evaluate anomaly scores on a split")
     ap.add_argument("--split", choices=SPLITS[1:], default="test")
-    ap.add_argument("--scorer", choices=["auto", "kalman", "features", "nn"], default="auto")
+    ap.add_argument("--scorer", default="auto",
+                    help="auto, kalman, features, nn or nn_<config> (e.g. nn_k6_m4)")
     ap.add_argument("--data_dir", default=None)
     ap.add_argument("--results_dir", default=None)
     d = ScoringConfig()

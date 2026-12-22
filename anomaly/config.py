@@ -7,9 +7,12 @@ results/ is git-ignored):
     data/detections/{split}_detections.parquet         raw YOLO + ByteTrack boxes
     data/features/features_{split}.parquet             member 2: Kalman box, velocity, TTC
     data/videos/<rel_path>                             a few .mp4 clips for the demo
-    data/scores/scores_{split}.parquet                 member 3 (NN) output (val + test required,
-                                                       train optional; see anomaly/nn_import.py)
-    data/nn_member3/{split}_vehicle_scores_lstm_v1.csv member 3's raw CSVs (converted by nn_import)
+    data/nn_member3/{split}_vehicle_scores_<config>.csv  member 3's CSVs, one set per NN
+                                                       configuration (e.g. lstm_v1, k6_m4)
+    data/scores/<config>/scores_{split}.parquet        the same, converted (anomaly/nn_import.py)
+    data/scores/scores_{split}.parquet                 NN output written directly in the interface
+                                                       format (optional, scorer "nn")
+      For every NN: val + test required, train optional.
     data/scores_baseline/<scorer>/scores_{split}.parquet   cached baseline scores
     data/fake/...                                      same layout, fake data (fallback only)
     results/                                           metrics, figures, demo videos
@@ -49,9 +52,21 @@ FEATURE_COLUMNS = {
 }
 KEYS = ("clip_id", "frame_id", "track_id")
 
+
+def is_nn(scorer: str) -> bool:
+    return scorer == "nn" or scorer.startswith("nn_")
+
+
+def nn_config(scorer: str) -> str | None:
+    """"nn_k6_m4" -> "k6_m4"; "nn" (flat interface files) -> None."""
+    return scorer[3:] if scorer.startswith("nn_") else None
+
 # Member 3's network output (CSV on their Drive, 22 Dec 2026): one row per
 # vehicle per frame, columns clip_id, track_id, frame_id, anomaly_score, n_preds.
-NN_MODEL = "lstm_v1"
+# One file set per configuration: {split}_vehicle_scores_<config>.csv. Each
+# configuration is its own scorer, "nn_<config>"; scorer "nn" is the flat
+# data/scores/scores_{split}.parquet interface.
+NN_CSV_PATTERN = "*_vehicle_scores_*.csv"
 NN_COLUMNS = {"score": "anomaly_score", "n_preds": "n_preds"}
 NN_REQUIRED_SPLITS = ("val", "test")
 
@@ -80,8 +95,9 @@ class DataPaths:
     def video(self, rel_path: str) -> Path:
         return self.videos_dir / rel_path
 
-    def nn_scores(self, split: str) -> Path:
-        return self.data_dir / "scores" / f"scores_{split}.parquet"
+    def nn_scores(self, split: str, config: str | None = None) -> Path:
+        base = self.data_dir / "scores"
+        return (base if config is None else base / config) / f"scores_{split}.parquet"
 
     def baseline_scores(self, scorer: str, split: str) -> Path:
         return self.data_dir / "scores_baseline" / scorer / f"scores_{split}.parquet"
@@ -100,12 +116,37 @@ class DataPaths:
         return self.results_dir / name
 
     # --- helpers ----------------------------------------------------------
-    def nn_csv(self, split: str) -> Path:
-        return self.data_dir / "nn_member3" / f"{split}_vehicle_scores_{NN_MODEL}.csv"
+    @property
+    def nn_csv_dir(self) -> Path:
+        return self.data_dir / "nn_member3"
+
+    def nn_csv(self, split: str, config: str) -> Path:
+        return self.nn_csv_dir / f"{split}_vehicle_scores_{config}.csv"
+
+    def nn_csv_configs(self) -> list[str]:
+        """Configurations that have at least one CSV in data/nn_member3/."""
+        out = set()
+        for f in self.nn_csv_dir.glob(NN_CSV_PATTERN):
+            split, _, cfg = f.stem.partition("_vehicle_scores_")
+            if split in SPLITS and cfg:
+                out.add(cfg)
+        return sorted(out)
+
+    def nn_scorers(self) -> list[str]:
+        """Usable NN scorers: "nn" (flat files) and "nn_<config>"; each needs val and test."""
+        out = []
+        if all(self.nn_scores(s).exists() for s in NN_REQUIRED_SPLITS):
+            out.append("nn")
+        base = self.data_dir / "scores"
+        if base.exists():
+            for d in sorted(p for p in base.iterdir() if p.is_dir()):
+                if all(self.nn_scores(s, d.name).exists() for s in NN_REQUIRED_SPLITS):
+                    out.append(f"nn_{d.name}")
+        return out
 
     def has_nn_scores(self) -> bool:
-        """NN scores usable: val (for tau) and test must exist; train is optional."""
-        return all(self.nn_scores(s).exists() for s in NN_REQUIRED_SPLITS)
+        """At least one NN with val (for tau) and test; train is optional."""
+        return bool(self.nn_scorers())
 
     @classmethod
     def resolve(cls, data_dir: Path | None = None, results_dir: Path | None = None,
