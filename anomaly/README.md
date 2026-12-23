@@ -13,48 +13,54 @@ detections / member 2 features / NN ──► raw_score per vehicle per frame   
                                     ──► metrics.json, scorer_comparison.md, figures/, demo videos
 ```
 
-## Results on the real CCD test split (22 Dec 2026)
+## Results on the real CCD test split (23 Dec 2026)
 
 1,500 test clips (300 normal, 1,200 crash). τ was chosen on val (≤ 10 % of
-normal val clips alarm) and frozen. **The demo now uses member 3's neural
-network (LSTM `lstm_v1`)**: when NN scores exist they replace the baselines.
+normal val clips alarm) and frozen. **The demo and the report use member
+3's `lstm_k6_m4_h64`** (6 past frames → 4 forecast frames, hidden size 64).
+Of the two NN configurations, it warned the most VAL crashes early (23.0 %
+vs 8.7 %).
 
 | scorer | frame ROC-AUC | frame AP | clip ROC-AUC | clip AP | false alarm rate | alarms/min | crashes warned early | warning mean / median |
 |---|---|---|---|---|---|---|---|---|
 | Kalman baseline | 0.583 | 0.274 | 0.526 | 0.802 | 10.0 % | 1.56 | 7.7 % | 1.48 s / 1.50 s |
-| Feature baseline | 0.640 | 0.294 | **0.584** | **0.838** | 10.3 % | 1.40 | **12.8 %** | 1.51 s / 1.50 s |
-| **Neural network (used)** | **0.672** | **0.335** | 0.550 | 0.834 | **6.3 %** | **0.88** | 9.7 % | 1.29 s / 1.20 s |
+| Feature baseline | 0.640 | 0.294 | 0.584 | 0.838 | 10.3 % | 1.40 | 12.8 % | 1.51 s / 1.50 s |
+| NN `lstm_v1` (k10, m5) | **0.672** | 0.335 | 0.550 | 0.834 | 6.3 % | 0.88 | 9.7 % | 1.29 s / 1.20 s |
+| **NN `lstm_k6_m4_h64` (used)** | 0.671 | **0.353** | **0.714** | **0.901** | **6.0 %** | 1.00 | **20.8 %** | **1.52 s / 1.40 s** |
 
-The rows are not at the same operating point: the NN's val τ gives only
-6.3 % false alarms on test, against about 10 % for the baselines. Reading the
-τ sweep (`tta_vs_far_curve` in `metrics_{scorer}.json`) at an equal false
-alarm rate gives a fairer comparison. These are descriptive test numbers and
-were not used to choose anything:
+The rows are not at quite the same false alarm rate. The τ sweep
+(`tta_vs_far_curve` in `metrics_{scorer}.json`) compares them at an equal
+rate. These are descriptive test numbers and were not used to choose
+anything:
 
-| false alarm rate ≤ | Kalman | Feature | NN |
-|---|---|---|---|
-| 5 % | 2.5 % | 5.7 % | 5.5 % |
-| 10 % | 7.7 % | 10.3 % | **13.8 %** |
-| 20 % | 16.1 % | 21.3 % | **22.2 %** |
+| false alarm rate ≤ | Kalman | Feature | NN `lstm_v1` | NN `lstm_k6_m4_h64` |
+|---|---|---|---|---|
+| 5 % | 2.5 % | 5.7 % | 5.5 % | **15.9 %** |
+| 10 % | 7.7 % | 10.3 % | 13.8 % | **29.0 %** |
+| 20 % | 16.1 % | 21.3 % | 22.2 % | **40.2 %** |
 
 (% of crashes warned early.)
 
 How to read these honestly (worth saying in the exam):
-- **The NN is the best frame-level scorer** (ROC-AUC 0.67, AP 0.34). At
-  equal false alarm rates it warns early about as often as the feature
-  baseline, or more often. Clip-level ROC-AUC is still close to chance for
-  all three.
+- **`lstm_k6_m4_h64` is clearly the best model.** At equal false alarm rates
+  it warns 2–3× more crashes early than anything else. It is also the
+  first scorer with a real clip-level signal (ROC-AUC 0.71).
 - **Chance level:** raising alarms at random times, as often as on normal
-  clips, would warn 4.7 % of crashes early at the NN's false alarm rate
-  (6.3 % at the baselines'). The NN warns 9.7 %, about 2× chance.
+  clips, would warn 4.7 % of crashes early. The model warns 20.8 %, about
+  4.4× chance, with a mean warning of 1.5 s.
 - **Frame ROC-AUC is confounded in CCD.** Crashes always start at frames
   30–49, so the frame number alone scores AUC 0.94. Clip-level metrics and
   warning time are the fairer view.
-- **Night and snow are hardest** for every scorer. NN clip AUC: night 0.37,
-  snow 0.42, day 0.57.
-- **Coverage:** the NN scores a vehicle only after 10 frames of its track
-  (1 s). 168 test clips (146 crash, 22 normal) have no NN score at all. They
-  get score 0, count as "no alarm", and stay in every metric.
+- **Night and snow are still hardest**, but much less so than before. Clip
+  AUC: night 0.60, snow 0.63, day 0.73. Crashes involving the ego car are
+  warned more often (26 % vs 15 %).
+- **One score per scene:** member 3 delivered this configuration per frame,
+  already combined over vehicles, so the demo shows the scene risk and the
+  alarm but cannot colour each car (boxes are drawn thin and white).
+  Vehicle-level output was asked for (open points).
+- **Coverage:** with a 6-frame input, scoring starts at frame 6 (vs 10). 106
+  test clips (87 crash, 19 normal) have no NN score. They get score 0, count
+  as "no alarm", and stay in every metric.
 - The full numbers are in `results/metrics.json` and
   `results/scorer_comparison.md`.
 
@@ -90,10 +96,13 @@ fetches the two CSVs and converts them. It does **not** download
 need them, and unpickling a downloaded file can execute code. Evaluation
 also converts any newer CSV automatically.
 
-**Several NN configurations.** Member 3 is trying several window settings
-(k past frames → m forecast frames, e.g. `k6_m4`). Each configuration goes
-in `data/nn_member3/` as `{split}_vehicle_scores_<config>.csv` (same
-columns; train, val, test; train optional). It becomes its own scorer,
+**Several NN configurations.** Member 3 tries several window settings
+(k past frames → m forecast frames). Each configuration goes in
+`data/nn_member3/` as `{split}_vehicle_scores_<config>.csv` (one row per
+vehicle per frame, as above) or `{split}_frame_scores_<config>.csv` (one row
+per frame: `clip_id, frame_id, anomaly_score, n_vehicles, has_pred`, the
+score already combined over the vehicles). Splits are train, val and test;
+train is optional. It becomes its own scorer,
 `nn_<config>`, with its own threshold, metrics and row in
 `results/scorer_comparison.md`. **The configuration used for the demo and
 the report is the one that warns the most VAL crashes early** at its val
@@ -155,7 +164,7 @@ python -m demo.render_clip --pick           # choose the 5 typical demo clips (t
 python scripts/download_data.py             # fetch the videos of the picked clips
 python -m demo.render_clip --pick           # render them on the real video
 streamlit run demo/app.py                   # dashboard: Live demo / Results / How it works
-python -m pytest                            # 34 tests
+python -m pytest                            # 35 tests
 ```
 
 `anomaly.evaluate` options: `--scorer {auto,kalman,features,nn,nn_<config>}`,
@@ -222,14 +231,23 @@ Outputs (in `results/`, git-ignored):
   NN, when present, replaces both.
 
 **Neural network (member 3)**
-- No train scores were delivered, so the NN's normaliser (mean/std of
+- *Frame-level files* (`lstm_k6_m4_h64`): frames with `has_pred == False`
+  (score 0, no forecast yet) are dropped, so they count as "no scored
+  vehicle" and are held, like every other scorer. Each remaining frame
+  becomes one pseudo-vehicle with `track_id` 0 (ByteTrack ids start at 1,
+  so it matches no box). The frame score then passes through the same
+  max → hold → 3-frame average → alarm pipeline unchanged. The level is
+  recorded in `data/scores/<config>/info.json`.
+- `lstm_k6_m4_h64` has train scores, so its normaliser and risk scale are
+  fitted on train like the baselines.
+- `lstm_v1` had no train scores, so its normaliser (mean/std of
   `log1p(raw)`) and risk scale are fitted on the **300 normal val clips**,
   the same clips τ is chosen on. That uses no crash labels and never touches
   test. The normaliser is a monotone transform, so it changes neither the
   ranking nor which frames cross τ; it only sets the units. With train
   scores, the code would use them as for the baselines, and nothing else
   changes. `scoring_params.json → fitted_on` records which split was used.
-- **Causal (confirmed by member 3).** `lstm_v1` reads 10 frames (0–9) and
+- **Causal (confirmed by member 3, for every configuration).** `lstm_v1` reads 10 frames (0–9) and
   forecasts the next 5 (10–14), then slides forward by 1 frame. The score
   of a vehicle at frame t is the average forecast error of every window
   that forecast frame t. Each of those windows only saw frames before t,
@@ -277,18 +295,18 @@ Outputs (in `results/`, git-ignored):
   night and a rain/snow crash (median risk, whatever the outcome; both are
   missed with the NN), and one day crash: the median warning time among
   the day crashes that *were* warned early. The success is shown, and its
-  label says how rare it is (10 % of day crashes with the NN). With the NN
-  the picks are Normal_001554, Normal_001193, Crash_000655 (day, warned
-  1.2 s early), Crash_000046 (night), Crash_001337 (rain/snow).
+  label says how rare it is (21 % of day crashes with `lstm_k6_m4_h64`).
+  The picks are Normal_002868, Normal_000652, Crash_000621 (day, warned
+  1.4 s early), Crash_000289 (night), Crash_000119 (rain/snow).
 - A clip is re-rendered automatically when its video, scorer or τ changed
   (`results/demo/<clip>.json`). Without the .mp4, a synthetic road scene is
   drawn and labelled.
 
 ## Open points for the team
-- Member 3 is sending more configurations (e.g. k = 6, m = 4) with train
-  scores. A shorter input window also scores short tracks sooner (with
-  `lstm_v1`, tracks under 11 rows get no score, and 168 test clips have no
-  score at all).
+- Member 3: could you also export `lstm_k6_m4_h64` **per vehicle**
+  (`{split}_vehicle_scores_lstm_k6_m4_h64.csv`, same format as `lstm_v1`)?
+  Then the demo can colour each car by its own risk again. Also, how is
+  the frame score combined over the vehicles (max or mean)?
 - Member 2: 56 test crash clips lose all their tracks in your filtering. Could
   the minimum track length be relaxed, or could those clips be kept?
 - Is 10 % the false-alarm target we want? `tta_vs_far.png` shows the

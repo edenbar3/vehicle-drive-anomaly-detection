@@ -8,7 +8,9 @@ results/ is git-ignored):
     data/features/features_{split}.parquet             member 2: Kalman box, velocity, TTC
     data/videos/<rel_path>                             a few .mp4 clips for the demo
     data/nn_member3/{split}_vehicle_scores_<config>.csv  member 3's CSVs, one set per NN
-                                                       configuration (e.g. lstm_v1, k6_m4)
+                                                       configuration (e.g. lstm_v1)
+    data/nn_member3/{split}_frame_scores_<config>.csv    same, one score per FRAME (scene-level,
+                                                       e.g. lstm_k6_m4_h64)
     data/scores/<config>/scores_{split}.parquet        the same, converted (anomaly/nn_import.py)
     data/scores/scores_{split}.parquet                 NN output written directly in the interface
                                                        format (optional, scorer "nn")
@@ -66,7 +68,10 @@ def nn_config(scorer: str) -> str | None:
 # One file set per configuration: {split}_vehicle_scores_<config>.csv. Each
 # configuration is its own scorer, "nn_<config>"; scorer "nn" is the flat
 # data/scores/scores_{split}.parquet interface.
-NN_CSV_PATTERN = "*_vehicle_scores_*.csv"
+# Frame-level files have no track_id: each frame becomes one pseudo-vehicle
+# with track_id FRAME_TRACK_ID (ByteTrack ids start at 1, so it matches no box).
+NN_LEVELS = {"vehicle": "_vehicle_scores_", "frame": "_frame_scores_"}
+FRAME_TRACK_ID = 0
 NN_COLUMNS = {"score": "anomaly_score", "n_preds": "n_preds"}
 NN_REQUIRED_SPLITS = ("val", "test")
 
@@ -120,17 +125,30 @@ class DataPaths:
     def nn_csv_dir(self) -> Path:
         return self.data_dir / "nn_member3"
 
-    def nn_csv(self, split: str, config: str) -> Path:
-        return self.nn_csv_dir / f"{split}_vehicle_scores_{config}.csv"
+    def nn_csv(self, split: str, config: str, level: str = "vehicle") -> Path:
+        return self.nn_csv_dir / f"{split}{NN_LEVELS[level]}{config}.csv"
 
-    def nn_csv_configs(self) -> list[str]:
-        """Configurations that have at least one CSV in data/nn_member3/."""
-        out = set()
-        for f in self.nn_csv_dir.glob(NN_CSV_PATTERN):
-            split, _, cfg = f.stem.partition("_vehicle_scores_")
-            if split in SPLITS and cfg:
-                out.add(cfg)
-        return sorted(out)
+    def nn_csv_configs(self) -> dict[str, str]:
+        """{configuration: "vehicle" | "frame"} for the CSVs in data/nn_member3/."""
+        out: dict[str, str] = {}
+        for level, sep in NN_LEVELS.items():
+            for f in self.nn_csv_dir.glob(f"*{sep}*.csv"):
+                split, _, cfg = f.stem.partition(sep)
+                if split in SPLITS and cfg:
+                    if out.get(cfg, level) != level:
+                        raise SystemExit(f"NN configuration {cfg!r} has both vehicle- and "
+                                         "frame-level files: keep one kind")
+                    out[cfg] = level
+        return dict(sorted(out.items()))
+
+    def nn_level(self, scorer: str) -> str:
+        """"vehicle" (one score per vehicle) or "frame" (one score per scene)."""
+        cfg = nn_config(scorer)
+        info = self.data_dir / "scores" / (cfg or "") / "info.json"
+        if cfg is None or not info.exists():
+            return "vehicle"
+        import json
+        return json.loads(info.read_text()).get("level", "vehicle")
 
     def nn_scorers(self) -> list[str]:
         """Usable NN scorers: "nn" (flat files) and "nn_<config>"; each needs val and test."""

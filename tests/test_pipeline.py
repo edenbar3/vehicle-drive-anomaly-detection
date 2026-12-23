@@ -242,7 +242,7 @@ def test_member3_csv_val_test_only_is_used(fake_paths, tmp_path):
         det["n_preds"] = 5
         paths.nn_csv(split, "lstm_v1").parent.mkdir(parents=True, exist_ok=True)
         det.to_csv(paths.nn_csv(split, "lstm_v1"), index=False)
-    assert not paths.has_nn_scores() and paths.nn_csv_configs() == ["lstm_v1"]
+    assert not paths.has_nn_scores() and paths.nn_csv_configs() == {"lstm_v1": "vehicle"}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         params = get_params(paths)                            # converts the CSVs itself
@@ -303,3 +303,38 @@ def test_several_nn_configs_best_on_val_is_used(fake_paths, tmp_path):
     assert "best of 2 NN configurations" in rep["scorer_selection"]
     comp = pd.read_csv(paths.results_dir / "scorer_comparison.csv")
     assert {"nn_k10_m5", "nn_k6_m4"} <= set(comp.scorer)
+
+
+def test_frame_level_nn_file(fake_paths, tmp_path):
+    """Member 3's frame-level CSV (no track_id): frames without a prediction are
+    dropped, each frame is one pseudo-vehicle that matches no box, and the demo
+    renders the scene risk without per-car risks."""
+    import shutil
+
+    from anomaly.config import FRAME_TRACK_ID
+    from anomaly.evaluate import get_params
+    from demo.render_clip import render
+
+    data = tmp_path / "data"
+    shutil.copytree(fake_paths.data_dir, data)
+    paths = DataPaths(data, tmp_path / "results", fake=True)
+    meta = pd.read_parquet(paths.metadata)
+    rng = np.random.default_rng(2)
+    paths.nn_csv_dir.mkdir(parents=True, exist_ok=True)
+    for split in ["train", "val", "test"]:
+        m = meta[meta.split == split]
+        fr = pd.DataFrame([(c, f) for c in m.clip_id for f in range(50)],
+                          columns=["clip_id", "frame_id"])
+        fr["has_pred"] = fr.frame_id >= 6
+        fr["anomaly_score"] = np.where(fr.has_pred, rng.random(len(fr)), 0.0)
+        fr["n_vehicles"] = 3
+        fr.to_csv(paths.nn_csv(split, "k6_m4", "frame"), index=False)
+    assert paths.nn_csv_configs() == {"k6_m4": "frame"}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        params = get_params(paths)
+    assert params.source == "nn_k6_m4" and paths.nn_level("nn_k6_m4") == "frame"
+    s = pd.read_parquet(paths.nn_scores("test", "k6_m4"))
+    assert (s.track_id == FRAME_TRACK_ID).all() and s.frame_id.min() == 6
+    cid = meta.query("split == 'test'").clip_id.iloc[0]
+    assert render(cid, paths, params=params).exists()

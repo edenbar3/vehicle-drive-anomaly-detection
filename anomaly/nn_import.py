@@ -3,9 +3,18 @@
     python -m anomaly.nn_import    # data/nn_member3/*.csv -> data/scores/<config>/scores_*.parquet
 
 Member 3's network (trained on normal train clips) comes as one CSV per split
-and configuration, ``data/nn_member3/{split}_vehicle_scores_<config>.csv``
-(e.g. ``lstm_v1``, ``k6_m4``), with columns
-``clip_id, track_id, frame_id, anomaly_score, n_preds``. Each configuration
+and configuration, in one of two forms:
+
+* vehicle-level ``{split}_vehicle_scores_<config>.csv`` (e.g. ``lstm_v1``):
+  ``clip_id, track_id, frame_id, anomaly_score, n_preds``;
+* frame-level ``{split}_frame_scores_<config>.csv`` (e.g. ``lstm_k6_m4_h64``):
+  ``clip_id, frame_id, anomaly_score, n_vehicles, has_pred``, the score
+  already combined over the vehicles of the frame by member 3. Rows with
+  ``has_pred == False`` (no prediction yet, score 0) are dropped, so those
+  frames count as "no scored vehicle" (held, like the other scorers). Each
+  remaining frame becomes one pseudo-vehicle with ``track_id`` 0, which
+  matches no real box: the demo shows the scene risk but no per-car colours.
+ Each configuration
 becomes its own scorer, ``nn_<config>``; ``anomaly.evaluate`` compares them
 and uses the best one on VAL.
 
@@ -26,7 +35,9 @@ import argparse
 import numpy as np
 import pandas as pd
 
-from anomaly.config import NN_COLUMNS, NN_REQUIRED_SPLITS, SPLITS, DataPaths
+import json
+
+from anomaly.config import FRAME_TRACK_ID, NN_COLUMNS, NN_REQUIRED_SPLITS, SPLITS, DataPaths
 
 OUT_COLUMNS = ["clip_id", "frame_id", "track_id", "raw_score", "n_preds"]
 
@@ -53,16 +64,32 @@ def convert(df: pd.DataFrame) -> pd.DataFrame:
             .reset_index(drop=True))
 
 
+def convert_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Frame-level CSV -> the same interface, one pseudo-vehicle per frame."""
+    need = {"clip_id", "frame_id", NN_COLUMNS["score"]}
+    missing = need - set(df.columns)
+    if missing:
+        raise ValueError(f"frame-level NN file is missing {sorted(missing)}; has {list(df.columns)}")
+    d = df
+    if "has_pred" in d:
+        d = d[d["has_pred"].astype(str).str.lower().isin(["true", "1"])]
+    d = d.assign(track_id=FRAME_TRACK_ID, n_preds=d.get("n_vehicles", 1))
+    return convert(d.drop(columns=["n_vehicles"], errors="ignore"))
+
+
 def import_all(paths: DataPaths, force: bool = False) -> dict[str, list[str]]:
     """Convert every CSV that is new; returns {config: splits available}."""
     done: dict[str, list[str]] = {}
-    for cfg in paths.nn_csv_configs():
+    for cfg, level in paths.nn_csv_configs().items():
+        info = paths.data_dir / "scores" / cfg / "info.json"
+        info.parent.mkdir(parents=True, exist_ok=True)
+        info.write_text(json.dumps({"level": level}))
         for split in SPLITS:
-            src, dst = paths.nn_csv(split, cfg), paths.nn_scores(split, cfg)
+            src, dst = paths.nn_csv(split, cfg, level), paths.nn_scores(split, cfg)
             if not src.exists():
                 continue
             if force or not dst.exists() or dst.stat().st_mtime < src.stat().st_mtime:
-                out = convert(pd.read_csv(src))
+                out = (convert_frame if level == "frame" else convert)(pd.read_csv(src))
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 out.to_parquet(dst, index=False)
                 print(f"{cfg} {split}: {len(out):,} rows, {out['clip_id'].nunique()} clips -> {dst}")

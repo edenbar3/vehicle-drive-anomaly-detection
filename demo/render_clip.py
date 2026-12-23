@@ -379,6 +379,9 @@ def render(clip_id: str, paths: DataPaths | None = None, force_synthetic: bool =
                                                             if row["crash_start_frame"] >= 0
                                                             else len(fr) // 2)
     model_label = scorer_name(params.source).lower()
+    if paths.nn_level(params.source) == "frame":     # one score per scene: no per-car risk
+        risks = {}
+        model_label += ", one score per scene (boxes not scored)"
     f = 0
     while True:
         if cap is not None:

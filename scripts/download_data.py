@@ -52,12 +52,16 @@ FILES = {
     "1Veio8PhLjLzJAEAf9KUvrK-QCi39AOGo": "features/clip_summary_test.parquet",
 }
 # Member 3's (ale's) Drive folder "cv_projects": NN scores as CSV. Only the
-# scores are fetched; artifacts/lstm_v1_checkpoint.pt and lstm_v1_scalers.pkl are
+# scores are fetched; the artifacts/ checkpoints (*.pt) and scalers (*.pkl) are
 # NOT (not needed to score, and unpickling a file from the internet can run code).
 NN_FOLDER_URL = "https://drive.google.com/drive/folders/1dzhgwIi-d8M4DY5mO7HyCWOcRURwEBcK"
 NN_FILES = {
     "1dpaWUQT6Io0kvBEiGp2AKM_vo2GLl8Ci": "nn_member3/val_vehicle_scores_lstm_v1.csv",
     "1MUg63aOvH3w8q1jwwIDYrLk7JM1ZwzKF": "nn_member3/test_vehicle_scores_lstm_v1.csv",
+    # k = 6 past frames -> m = 4 forecast, hidden size 64; one score per FRAME (23 Dec 2026)
+    "1WVwhYZhng_oCORYsIgm6fFxhYchhAX-K": "nn_member3/train_frame_scores_lstm_k6_m4_h64.csv",
+    "1rBwpZLc81WAYANeiIyslT19T75BIENLV": "nn_member3/val_frame_scores_lstm_k6_m4_h64.csv",
+    "1-gIItpcuHmg7s6pVxRL-stFX8xFLaBAv": "nn_member3/test_frame_scores_lstm_k6_m4_h64.csv",
 }
 ZIPS = {  # top folder inside rel_path -> Drive id of the zip in videos/
     "Crash-1500": "1fmcwGhr8JT9YfLUrlcvuCZ3ychi2eyFP",

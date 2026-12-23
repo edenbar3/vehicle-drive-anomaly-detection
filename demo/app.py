@@ -309,8 +309,12 @@ with tab_how:
     desc = MODEL_DESC.get("nn" if is_nn(model) else model, "")
     st.markdown(f"**Model in use: {model_name}.** It {desc}.")
     if is_nn(model):
-        st.markdown("It needs 1 s of a vehicle's track (10 frames) before it can score it, so "
-                    "vehicles seen for less time have no score yet.")
+        st.markdown("It needs a few frames of a vehicle's track before it can score it, so "
+                    "vehicles that just appeared have no score yet.")
+        if paths.nn_level(model) == "frame":
+            st.markdown("This version gives **one score for the whole scene**, combined over "
+                        "the vehicles by the network, so the boxes in the video are not "
+                        "coloured per car.")
     else:
         st.markdown("The neural network is not ready yet. When its scores are added, the demo "
                     "switches to them automatically and this page will say so.")
